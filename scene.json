@@ -1,0 +1,204 @@
+{
+ "source": "digital-twin branch: sim2real/scenes/cups_20261024/scene.json (cup scene of 2026-10-24, 40 real episodes) and that branch's config/camera_calibration.json; robot base = world origin (libfranka O)",
+ "table": {
+  "surface_z_m": -0.0005,
+  "x_m": [
+   -0.3,
+   1.0196
+  ],
+  "y_m": [
+   -0.3908,
+   0.45
+  ],
+  "texture": "table_texture.png",
+  "texture_layout": "columns along +x, rows from y_max (top row) to y_min"
+ },
+ "cups": {
+  "red": {
+   "height_m": 0.0907,
+   "bottom_diameter_m": 0.0856,
+   "top_diameter_m": 0.0543,
+   "start_xy_m": [
+    0.4,
+    0.178
+   ],
+   "rgba": [
+    0.75,
+    0.15,
+    0.12,
+    1
+   ],
+   "seen_in_episodes": 40
+  },
+  "blue": {
+   "height_m": 0.099,
+   "bottom_diameter_m": 0.0874,
+   "top_diameter_m": 0.0515,
+   "start_xy_m": [
+    0.405,
+    -0.187
+   ],
+   "rgba": [
+    0.16,
+    0.27,
+    0.62,
+    1
+   ],
+   "seen_in_episodes": 40
+  },
+  "black": {
+   "height_m": 0.0635,
+   "bottom_diameter_m": 0.0815,
+   "top_diameter_m": 0.0642,
+   "start_xy_m": [
+    0.363,
+    -0.091
+   ],
+   "rgba": [
+    0.08,
+    0.08,
+    0.08,
+    1
+   ],
+   "seen_in_episodes": 34
+  }
+ },
+ "static_camera": {
+  "name": "static_cam",
+  "T_base_cam": [
+   [
+    -0.05325,
+    0.12595,
+    -0.99061,
+    1.77061
+   ],
+   [
+    0.99763,
+    -0.03654,
+    -0.05827,
+    0.03112
+   ],
+   [
+    -0.04354,
+    -0.99136,
+    -0.12371,
+    0.40663
+   ],
+   [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ]
+  ],
+  "K": [
+   [
+    606.27197265625,
+    0.0,
+    324.6954040527344
+   ],
+   [
+    0.0,
+    606.0158081054688,
+    245.3185272216797
+   ],
+   [
+    0.0,
+    0.0,
+    1.0
+   ]
+  ],
+  "width": 640,
+  "height": 480,
+  "frame": "OpenCV (x right, y down, z forward)"
+ },
+ "wrist_camera": {
+  "name": "wrist_cam",
+  "T_ee_cam": [
+   [
+    0.20164,
+    -0.73672,
+    -0.64544,
+    0.11878
+   ],
+   [
+    0.97939,
+    0.14393,
+    0.14169,
+    -0.03432
+   ],
+   [
+    -0.01149,
+    -0.66071,
+    0.75056,
+    -0.10109
+   ],
+   [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ]
+  ],
+  "K": [
+   [
+    614.8515625,
+    0.0,
+    322.1319885253906
+   ],
+   [
+    0.0,
+    615.16162109375,
+    243.16213989257812
+   ],
+   [
+    0.0,
+    0.0,
+    1.0
+   ]
+  ],
+  "width": 640,
+  "height": 480,
+  "frame": "OpenCV; ee = libfranka O_T_EE (hand + 0.1034 m along z)"
+ },
+ "teleop": {
+  "home_joints": [
+   -0.00633,
+   -0.99146,
+   0.02246,
+   -2.68242,
+   0.05889,
+   1.69572,
+   0.88545
+  ],
+  "workspace_x_m": [
+   0.16,
+   1.0
+  ],
+  "workspace_y_m": [
+   -0.3,
+   0.35
+  ],
+  "workspace_z_m": [
+   0.0,
+   0.71
+  ],
+  "max_linear_speed_m_s": 0.25,
+  "max_angular_speed_rad_s": 0.4,
+  "max_linear_acceleration_m_s2": 1.0,
+  "max_angular_acceleration_rad_s2": 2.5,
+  "quest_position_gain": 5.0,
+  "quest_rotation_gain": 5.0,
+  "quest_axis_reorder": [
+   3,
+   1,
+   2,
+   4
+  ],
+  "quest_position_scale": 1.0,
+  "quest_level_frame": true,
+  "quest_rotation_scale": 1.5,
+  "quest_timeout_ms": 300,
+  "note": "config/teleop.conf of the main branch (lab values)"
+ }
+}
