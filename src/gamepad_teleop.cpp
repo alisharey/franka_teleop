@@ -397,6 +397,8 @@ class TeleopInput {
   [[nodiscard]] virtual uint64_t gripper_command_count() const = 0;
   // Counts "go to the home pose" requests (Quest: downward stick flick).
   [[nodiscard]] virtual uint64_t home_requests() const { return 0; }
+  // A joint-position target instead of a twist (policy input, flags bit 2); false = none.
+  [[nodiscard]] virtual bool joint_target(std::array<double, 7>& /*q*/) const { return false; }
   virtual void snapshot(telemetry::Sample& sample) const = 0;
 };
 
@@ -804,13 +806,20 @@ class PolicyTeleopInput final : public TeleopInput {
       sender_session_ = session;
       sender_count_ = count;
       const auto& a = packet_.action;
-      for (size_t axis = 0; axis < 3; ++axis) target_position_[axis] = robot_position_[axis] + a[axis];
-      target_rotation_ = telemoma::multiply(telemoma::from_euler_xyz({a[3], a[4], a[5]}), robot_rotation_);
+      joint_mode_ = packet_.joint;
       has_target_ = true;
+      if (joint_mode_) {
+        // Joint target (a detour along a planned joint path): the 7 numbers are joint
+        // positions; the Cartesian target and the gripper are left as they are.
+        std::copy(a.begin(), a.end(), joint_target_.begin());
+      } else {
+        for (size_t axis = 0; axis < 3; ++axis) target_position_[axis] = robot_position_[axis] + a[axis];
+        target_rotation_ = telemoma::multiply(telemoma::from_euler_xyz({a[3], a[4], a[5]}), robot_rotation_);
+      }
       // Gripper target (1 open, 0 closed) with hysteresis: temporal aggregation
       // averages it, so it passes 0.5 gradually. A gripper command (the web page's
       // button) applies while the arm holds still too.
-      if (packet_.enabled || packet_.gripper) {
+      if (!joint_mode_ && (packet_.enabled || packet_.gripper)) {
         const int current = gripper_action_.load();
         const int wanted = a[6] >= 0.65 ? 1 : a[6] <= 0.35 ? 2 : current;
         if (wanted != 0 && wanted != current) {
@@ -821,6 +830,11 @@ class PolicyTeleopInput final : public TeleopInput {
       }
     }
     if (!has_target_) {
+      return;
+    }
+    if (joint_mode_) {  // no Cartesian command (telemetry: a zero pose action)
+      action_ = {0, 0, 0, 0, 0, 0, action_[6]};
+      rotation_error_ = {};
       return;
     }
     // The tracking error in TeleMoMa's action form (what /teleop/quest records).
@@ -842,7 +856,7 @@ class PolicyTeleopInput final : public TeleopInput {
   [[nodiscard]] double speed_scale() const override { return 1.0; }
 
   [[nodiscard]] std::array<double, 6> command_twist(const Config& config) const override {
-    if (!deadman_pressed()) {
+    if (!deadman_pressed() || joint_mode_) {
       return {};
     }
     std::array<double, 6> twist{};
@@ -857,6 +871,14 @@ class PolicyTeleopInput final : public TeleopInput {
       if (angular > config.max_angular_speed_rad_s) twist[3 + axis] *= config.max_angular_speed_rad_s / angular;
     }
     return twist;
+  }
+
+  [[nodiscard]] bool joint_target(std::array<double, 7>& q) const override {
+    if (!deadman_pressed() || !joint_mode_) {
+      return false;
+    }
+    q = joint_target_;
+    return true;
   }
 
   [[nodiscard]] uint64_t take_gripper_action() override { return gripper_action_sequence_.exchange(0); }
@@ -893,6 +915,8 @@ class PolicyTeleopInput final : public TeleopInput {
   uint64_t home_requests_{0};
   bool fresh_{false};
   bool has_target_{false};
+  bool joint_mode_{false};
+  std::array<double, 7> joint_target_{};
   double age_s_{0.0};
   telemoma::Vec3 robot_position_{};
   telemoma::Mat3 robot_rotation_{1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -1050,6 +1074,10 @@ constexpr std::array<double, 7> kJointUpperRad{2.7501, 1.7918, 2.9065, -0.1458,
 constexpr double kJointLimitMarginRad = 0.05;
 // Teleop cap on any joint's speed; well under the FR3's 2.6-5.3 rad/s.
 constexpr double kMaximumJointSpeedRad_s = 1.0;
+// Joint-target mode (policy input, flags bit 2): joint velocity = this gain x the
+// joint's error [1/s]. A target moving at v is followed v / gain behind (0.1 s), so a
+// sender following a path sends its point 0.1 s ahead (safe_rl_symbolic csafe/real_env.py).
+constexpr double kJointTargetGain_1_s = 10.0;
 // Null-space (elbow) motion fades in between 0 and this fraction of full stick,
 // so the elbow never moves by itself while the sticks are idle.
 constexpr double kNullspaceFullActivity = 0.1;
@@ -1605,6 +1633,26 @@ int main(int argc, char** argv) {
               dq = {};
             }
             joint_velocity = dq;
+            applied_fence_scale = scale;
+          }
+
+          // 3a. Joint target (policy input, flags bit 2: a detour along a planned joint
+          //     path): replaces the IK. Each joint goes toward its target at
+          //     kJointTargetGain_1_s x its error, within the bounds of step 2 (limit
+          //     margins, elbow stop, 1 rad/s), the gripper's motion kept inside the box as
+          //     in 3b; then the same joint S-curve and robot limits (step 4). The
+          //     Cartesian contact back-off (limit_contact) does not apply here; the
+          //     robot's collision thresholds do.
+          if (std::array<double, 7> goal{}; motion_enabled && input->joint_target(goal)) {
+            for (size_t joint = 0; joint < 7; ++joint) {
+              joint_velocity[joint] =
+                  std::clamp(kJointTargetGain_1_s * (goal[joint] - state.q[joint]), lower[joint], upper[joint]);
+            }
+            const std::array<double, 42> jacobian = model.zeroJacobian(franka::Frame::kEndEffector, state);
+            const double scale = fence_scale(state, config, workspace, jacobian, joint_velocity);
+            for (double& value : joint_velocity) {
+              value *= scale;
+            }
             applied_fence_scale = scale;
           }
 

@@ -5,12 +5,16 @@
 //   char     magic[4]        "FPA1"
 //   uint32   flags           bit 0: enabled (apply the action; 0 = hold still)
 //                            bit 1: gripper command: apply action[6] even when not enabled
+//                            bit 2: joint target: action[0..6] are the 7 joint positions [rad] to
+//                                   go to (safe_rl_symbolic's detours, tools/robot_bridge); the
+//                                   Cartesian path and the gripper are left alone
 //   uint64   sequence        increments per policy step
 //   uint64   home_requests   upper 32 bits: sender session (random per sender start);
 //                            lower 32 bits: count, +1 per request for the saved home pose
 //   double   action[7]       TeleMoMa action [dx dy dz droll dpitch dyaw gripper]:
 //                            base frame, target - current position [m], scipy "xyz"
-//                            Euler of R_target R_current^T [rad], gripper 1 = open
+//                            Euler of R_target R_current^T [rad], gripper 1 = open;
+//                            with bit 2: joint positions q1..q7 [rad]
 //
 // A reader thread receives; the control loop only calls latest(), which never
 // blocks (try_lock), as quest_input.h does.
@@ -43,6 +47,7 @@ struct Packet {
   uint64_t home_requests{};
   bool enabled{};
   bool gripper{};  // flags bit 1
+  bool joint{};    // flags bit 2: action = joint positions
   std::array<double, 7> action{};
   int64_t receive_steady_ns{};
   int64_t receive_ns{};  // system clock, for telemetry
@@ -73,6 +78,7 @@ inline bool parse(const unsigned char* data, size_t size, Packet& out) {
   std::memcpy(out.action.data(), data + 24, 56);
   out.enabled = (flags & 1U) != 0;
   out.gripper = (flags & 2U) != 0;
+  out.joint = (flags & 4U) != 0;
   for (const double value : out.action) {
     if (!std::isfinite(value)) {
       return false;

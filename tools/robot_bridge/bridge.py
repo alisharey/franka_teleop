@@ -15,7 +15,8 @@ Requests (multiprocessing.connection, one client at a time), each answered at on
                                    with their stamps
     ('obstacle',)                  the tracked obstacle's points (N, 3, base frame) and the stamp of the camera frame they come
                                    from, the tracker's rate and time per frame; points None while nothing is selected
-    ('send', action, enabled, grip)  one packet to the teleop (action: TeleMoMa (7), gripper 1 open / 0 closed)
+    ('send', action, enabled, grip[, joint])  one packet to the teleop (action: TeleMoMa (7), gripper 1 open / 0
+                                   closed; joint: action = 7 joint positions, the teleop's joint-target mode)
     ('home',)                      the teleop's saved home pose (as vla/baku/deploy.py): returns when there, raises otherwise
 
 The obstacle: clicked on the page (http://localhost:--web-port) in the static camera's view; EdgeTAM tracks it
@@ -313,9 +314,10 @@ class Bridge:
                     lift_ms=self.points_ms, error=t.error, tracker=self.args.tracker)
 
     # ------------------------------------------------------------------------------------------- the robot
-    def send(self, action, enabled, gripper=False):
+    def send(self, action, enabled, gripper=False, joint=False):
         self.sequence += 1
-        self.socket.sendto(PACKET.pack(b'FPA1', (1 if enabled else 0) | (2 if gripper else 0), self.sequence,
+        flags = (1 if enabled else 0) | (2 if gripper else 0) | (4 if joint else 0)
+        self.socket.sendto(PACKET.pack(b'FPA1', flags, self.sequence,
                                        (self.session << 32) | (self.home_requests & 0xFFFFFFFF),
                                        *[float(v) for v in action]), self.udp)
 
