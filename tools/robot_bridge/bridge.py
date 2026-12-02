@@ -20,7 +20,8 @@ Requests (multiprocessing.connection, one client at a time), each answered at on
     ('home',)                      the teleop's saved home pose (as vla/baku/deploy.py): returns when there, raises otherwise
 
 The obstacle: clicked on the page (http://localhost:--web-port) in the static camera's view; EdgeTAM tracks it
-(tools/click_to_move/tracker.py) on this PC (--tracker local) or on another (--tracker <host>: tracker_server.py there,
+(tools/click_to_move/tracker.py) on this PC (--tracker local), not at all (--tracker none: runs without obstacles) or on
+another (--tracker <host>: tracker_server.py there,
 started by robot_bridge.sh; color frames go as JPEG, masks come back). Each mask with the aligned depth of its own frame
 gives the points: base frame through the static camera's calibration, without what lies within TABLE_BAND_M of the table
 plane or under it, in VOXEL_M voxels. The robot's own points (a mask leaking onto the arm) are removed by the
@@ -38,6 +39,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client, Listener
 from pathlib import Path
 
@@ -227,6 +229,20 @@ class RemoteTracker:
                 self.result = dict(cam=self.cam, mask=mask, depth=depth, K=K, stamp=stamp, time=time.monotonic())
 
 
+class NoTracker:
+    """--tracker none: no obstacle tracking (a policy run without obstacles: EdgeTAM is not loaded)."""
+    ready, error, fps, ms, link_ms = True, None, None, None, None
+
+    def start(self, cam, u, v):
+        raise RuntimeError('no obstacle tracking in this session (--tracker none)')
+
+    def clear(self):
+        pass
+
+    def latest(self):
+        return None
+
+
 class Bridge:
     def __init__(self, args):
         self.args = args
@@ -247,7 +263,9 @@ class Bridge:
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp = ('127.0.0.1', int(self.teleop.get('policy_port', 47820)))
         self.sequence, self.session, self.home_requests = 0, random.getrandbits(32) | 1, 0
-        if args.tracker == 'local':
+        if args.tracker == 'none':
+            self.tracker = NoTracker()
+        elif args.tracker == 'local':
             from tracker import Tracker
             self.tracker = Tracker(self.ros.rgb_frame)
         else:
@@ -390,7 +408,11 @@ class Bridge:
         listener = Listener(('127.0.0.1', self.args.port), authkey=AUTHKEY)
         print('bridge serving on 127.0.0.1:%d' % self.args.port, flush=True)
         while True:
-            conn = listener.accept()
+            try:
+                conn = listener.accept()
+            except (OSError, EOFError, AuthenticationError) as error:      # (a probe, a wrong key: the bridge goes on)
+                print('connection refused: %r' % error, flush=True)
+                continue
             print('client connected', flush=True)
             while True:
                 try:
@@ -494,7 +516,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--port', type=int, default=47930, help='the local socket for csafe/real_env.py')
     p.add_argument('--web-port', type=int, default=8790)
-    p.add_argument('--tracker', default='local', help="'local' (EdgeTAM on this PC) or the tracking PC's address")
+    p.add_argument('--tracker', default='local', help="'local' (EdgeTAM on this PC), 'none' (no tracking) or the tracking "
+                                                     "PC's address")
     p.add_argument('--tracker-port', type=int, default=47912)
     p.add_argument('--static', default='cam_2')
     p.add_argument('--wrist', default='cam_1')

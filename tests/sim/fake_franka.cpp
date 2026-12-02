@@ -50,6 +50,9 @@ static RobotState make_state(const fr3_sim::Vec7& q) {
 
 RobotState Robot::readOnce() { return make_state(impl_->q); }
 void Robot::automaticErrorRecovery() {}
+// Collision thresholds (config collision_*): the simulated arm has no contact, so they have no effect here.
+void Robot::setCollisionBehavior(const std::array<double, 7>&, const std::array<double, 7>&, const std::array<double, 6>&,
+                                 const std::array<double, 6>&) {}
 
 auto Robot::getUpperJointVelocityLimits(const std::array<double, kNumJoints>& q) -> std::array<double, kNumJoints> {
   return fr3_sim::upper_bound(q, 0.0);

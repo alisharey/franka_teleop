@@ -14,6 +14,7 @@ with the depth of the frame of the same stamp.
 import argparse
 import threading
 import time
+from multiprocessing import AuthenticationError
 from multiprocessing.connection import Listener
 
 import cv2
@@ -59,7 +60,11 @@ def main():
     listener = Listener(('0.0.0.0', args.port), authkey=AUTHKEY)
     print('tracker serving on port %d' % args.port, flush=True)
     while True:
-        conn = listener.accept()
+        try:
+            conn = listener.accept()
+        except (OSError, EOFError, AuthenticationError) as error:          # (a probe, a wrong key: it goes on)
+            print('connection refused: %r' % error, flush=True)
+            continue
         print('bridge connected', flush=True)
         send_lock, alive = threading.Lock(), [True]
 

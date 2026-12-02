@@ -1642,11 +1642,21 @@ int main(int argc, char** argv) {
           //     margins, elbow stop, 1 rad/s), the gripper's motion kept inside the box as
           //     in 3b; then the same joint S-curve and robot limits (step 4). The
           //     Cartesian contact back-off (limit_contact) does not apply here; the
-          //     robot's collision thresholds do.
+          //     robot's collision thresholds do. Toward a joint limit each joint is also
+          //     kept at a speed it can stop from within the joint S-curve before the
+          //     limit's margin (the IK's limit repulsion does this in the other mode;
+          //     without it a joint driven into its limit at 1 rad/s tripped the simulated
+          //     FR3's joint velocity reflex, tests/sim/run_joint_session.sh).
           if (std::array<double, 7> goal{}; motion_enabled && input->joint_target(goal)) {
             for (size_t joint = 0; joint < 7; ++joint) {
-              joint_velocity[joint] =
-                  std::clamp(kJointTargetGain_1_s * (goal[joint] - state.q[joint]), lower[joint], upper[joint]);
+              const double up = std::min(upper[joint],
+                                         stoppable_speed(kJointUpperRad[joint] - kJointLimitMarginRad - state.q[joint],
+                                                         kJointShaperAccelerationRad_s2, kJointShaperJerkRad_s3));
+              const double down = std::max(lower[joint],
+                                           -stoppable_speed(state.q[joint] - kJointLowerRad[joint] - kJointLimitMarginRad,
+                                                            kJointShaperAccelerationRad_s2, kJointShaperJerkRad_s3));
+              joint_velocity[joint] = std::clamp(kJointTargetGain_1_s * (goal[joint] - state.q[joint]), std::min(down, 0.0),
+                                                 std::max(up, 0.0));
             }
             const std::array<double, 42> jacobian = model.zeroJacobian(franka::Frame::kEndEffector, state);
             const double scale = fence_scale(state, config, workspace, jacobian, joint_velocity);
