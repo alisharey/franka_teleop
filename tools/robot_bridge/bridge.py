@@ -437,11 +437,27 @@ class Bridge:
             img[result['mask']] = (0.5 * img[result['mask']] + [0, 0, 127]).astype(np.uint8)
         return cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
 
+    def wrist_view(self):
+        with self.ros.lock:
+            color = self.ros.color.get(self.args.wrist)
+        return None if color is None else cv2.imencode('.jpg', color[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+
+    def camera(self):
+        """The static camera for drawing in its view: intrinsics (None until camera_info arrives), its pose in the base
+        frame, the image size."""
+        color, _, K, _ = self.ros.rgb_frame(self.args.static)
+        return dict(K=None if K is None else K.tolist(), T_base_cam=self.T_base_cam.tolist(),
+                    size=None if color is None else [color.shape[1], color.shape[0]])
+
     def status(self):
         o = self.obstacle()
         robot = self.ros.robot()
         f = lambda x, n=0: None if x is None else round(x, n)      # noqa: E731
-        return dict(robot=robot is not None, points=None if o['points'] is None else len(o['points']),
+        with self.ros.lock:
+            stamps = {k: self.ros.stamp.get(cam) for k, cam in (('static', self.args.static), ('wrist', self.args.wrist))}
+        cams = {k + '_age_ms': None if v is None else round((time.time() - v) * 1000) for k, v in stamps.items()}
+        return dict(robot=robot is not None, robot_errors=None if robot is None else robot.get('errors'),
+                    points=None if o['points'] is None else len(o['points']), **cams,
                     age_ms=None if o['stamp'] is None else f((time.time() - o['stamp']) * 1000),
                     tracker=o['tracker'], tracker_fps=f(o['tracker_fps'], 1), tracker_ms=f(o['tracker_ms']),
                     link_and_wait_ms=f(o['link_ms'], 1), error=o['error'] or (None if self.tracker.ready else 'EdgeTAM loading'))
@@ -477,8 +493,8 @@ def serve_page(bridge, port):
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path.startswith('/view.jpg'):
-                jpg = bridge.view()
+            if self.path.startswith('/view.jpg') or self.path.startswith('/wrist.jpg'):
+                jpg = bridge.view() if self.path.startswith('/view.jpg') else bridge.wrist_view()
                 if jpg is None:
                     return self._json({'error': 'no image'}, 503)
                 self.send_response(200)
@@ -488,6 +504,8 @@ def serve_page(bridge, port):
                 self.wfile.write(jpg)
             elif self.path.startswith('/api/status'):
                 self._json(bridge.status())
+            elif self.path.startswith('/api/camera'):
+                self._json(bridge.camera())
             else:
                 body = PAGE.encode()
                 self.send_response(200)
