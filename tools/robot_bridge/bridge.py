@@ -347,6 +347,10 @@ class Bridge:
         home = np.array(numbers(self.teleop['home_joints'])) if 'home_joints' in self.teleop else None
         if home is None:
             raise RuntimeError('no home_joints in %s (tools/save_home_pose.sh)' % self.args.teleop_config)
+        robot = self.ros.robot()
+        if robot is not None and max(abs(x) for x in robot['dq']) < 0.01 \
+                and float(np.max(np.abs(np.array(robot['q']) - home))) < HOME_TOLERANCE_RAD:
+            return True                     # (already there and still: no move, no wait)
         for _ in range(3):                  # announce this sender's session first, so the request below counts
             self.hold()
             time.sleep(0.02)
@@ -446,8 +450,49 @@ class Bridge:
         """The static camera for drawing in its view: intrinsics (None until camera_info arrives), its pose in the base
         frame, the image size."""
         color, _, K, _ = self.ros.rgb_frame(self.args.static)
-        return dict(K=None if K is None else K.tolist(), T_base_cam=self.T_base_cam.tolist(),
-                    size=None if color is None else [color.shape[1], color.shape[0]])
+        c = self.teleop
+        return dict(K=None if K is None else K.tolist(), T_base_cam=self.T_base_cam.tolist(), T_ee_cam=self.T_ee_cam.tolist(),
+                    size=None if color is None else [color.shape[1], color.shape[0]], table=self.table,
+                    workspace=[numbers(c[k]) for k in ('workspace_x_m', 'workspace_y_m', 'workspace_z_m')])
+
+    def robot_state(self):
+        r = self.ros.robot()
+        return {} if r is None else dict(q=r['q'], gripper_width=r['gripper_width'], o_t_ee=r['o_t_ee'])
+
+    def obstacle_points(self):
+        o = self.obstacle()
+        return dict(points=None if o['points'] is None else o['points'].tolist(), stamp=o['stamp'])
+
+    def table_point(self, fx, fy):
+        """The base-frame point under a click on the static view (the median depth around it, as curobo_move.py)."""
+        color, depth, K, _ = self.ros.rgb_frame(self.args.static)
+        if depth is None or K is None:
+            raise RuntimeError('no depth from %s' % self.args.static)
+        h, w = depth.shape
+        u, v = int(round(fx * w)), int(round(fy * h))
+        patch = depth[max(v - 3, 0):v + 4, max(u - 3, 0):u + 4].astype(float)
+        patch = patch[patch > 0]
+        if not len(patch):
+            raise RuntimeError('no depth at that pixel: click on the table surface')
+        z = float(np.median(patch)) / 1000.0
+        p = np.array([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])
+        return (self.T_base_cam[:3, :3] @ p + self.T_base_cam[:3, 3]).tolist()
+
+    def table_save(self, points):
+        """A least-squares plane through the clicked corners (>= 3) as config/table_plane.json (the format of
+        tools/click_to_move/curobo_move.py), used from now on here (the obstacle's table cut) and by the environment."""
+        pts = np.asarray(points, float)
+        if pts.ndim != 2 or len(pts) < 3:
+            raise ValueError('at least 3 table points')
+        centre = pts.mean(0)
+        normal = np.linalg.svd(pts - centre, full_matrices=False)[2][2]
+        normal = normal if normal[2] > 0 else -normal
+        residual = float(np.max(np.abs((pts - centre) @ normal))) * 1000
+        table = dict(origin=centre.tolist(), up=normal.tolist(), clicked=pts.tolist(), max_residual_mm=round(residual, 1),
+                     saved=time.strftime('%Y-%m-%d %H:%M:%S'))
+        Path(self.args.table).write_text(json.dumps(table, indent=1))
+        self.table, self.origin, self.up = table, centre, normal
+        return table
 
     def status(self):
         o = self.obstacle()
@@ -506,6 +551,10 @@ def serve_page(bridge, port):
                 self._json(bridge.status())
             elif self.path.startswith('/api/camera'):
                 self._json(bridge.camera())
+            elif self.path.startswith('/api/robot'):
+                self._json(bridge.robot_state())
+            elif self.path.startswith('/api/obstacle'):
+                self._json(bridge.obstacle_points())
             else:
                 body = PAGE.encode()
                 self.send_response(200)
@@ -517,11 +566,16 @@ def serve_page(bridge, port):
         def do_POST(self):
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
+                out = {'ok': True}
                 if self.path == '/api/select':
                     bridge.select(float(body['fx']), float(body['fy']))
                 elif self.path == '/api/clear':
                     bridge.clear()
-                self._json({'ok': True})
+                elif self.path == '/api/table_point':
+                    out = {'point': bridge.table_point(float(body['fx']), float(body['fy']))}
+                elif self.path == '/api/table_save':
+                    out = {'table': bridge.table_save(body['points'])}
+                self._json(out)
             except Exception as error:
                 self._json({'error': str(error)}, 400)
 
