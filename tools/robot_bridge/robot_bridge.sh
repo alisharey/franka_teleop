@@ -42,7 +42,10 @@ fi
 # own sessions (setsid): Ctrl-C is for the teleop; the cleanup below stops these
 setsid ros2 launch franka_teleop recording.launch.py config:=config/recording.yaml recorder:=false > "log/bridge_cameras_$STAMP.log" 2>&1 &
 CAMERAS=$!
-setsid tools/click_to_move/curobo/.venv/bin/python tools/robot_bridge/bridge.py --tracker "$TRACKER" "${ARGS[@]}" > "log/bridge_$STAMP.log" 2>&1 &
+# the bridge's Python: rclpy from ROS, numpy, OpenCV, torch + transformers for a local EdgeTAM (BRIDGE_PYTHON; default
+# this repository's click_to_move venv; safe_rl_symbolic's real/start.sh passes its own HACS environment)
+BRIDGE_PYTHON=${BRIDGE_PYTHON:-tools/click_to_move/curobo/.venv/bin/python}
+setsid "$BRIDGE_PYTHON" tools/robot_bridge/bridge.py --tracker "$TRACKER" "${ARGS[@]}" > "log/bridge_$STAMP.log" 2>&1 &
 BRIDGE=$!
 cleanup() {
   kill -TERM "$BRIDGE" 2> /dev/null  # a background python ignores SIGINT
