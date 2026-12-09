@@ -13,6 +13,8 @@ Requests (multiprocessing.connection, one client at a time), each answered at on
     ('images', size)               the static and the wrist camera's newest color frames, RGB, the whole frame resized to
                                    size x size (cv2 INTER_AREA, as the training data: safe_rl_symbolic tools/franka_dataset.py),
                                    with their stamps
+    ('frames',)                    both cameras' newest whole color frames, RGB, by camera name (a policy that preprocesses
+                                   them itself: safe_rl_symbolic csafe/baku.py)
     ('obstacle',)                  the tracked obstacle's points (N, 3, base frame) and the stamp of the camera frame they come
                                    from, the tracker's rate and time per frame; points None while nothing is selected
     ('send', action, enabled, grip[, joint])  one packet to the teleop (action: TeleMoMa (7), gripper 1 open / 0
@@ -391,8 +393,15 @@ class Bridge:
             out[key + '_stamp'] = stamp
         return out
 
+    def frames(self):
+        with self.ros.lock:
+            out = {cam: self.ros.color.get(cam) for cam in (self.args.static, self.args.wrist)}
+        return None if any(v is None for v in out.values()) else out
+
     def handle(self, request):
         kind = request[0]
+        if kind == 'frames':
+            return self.frames()
         if kind == 'state':
             return self.ros.robot()
         if kind == 'send':
