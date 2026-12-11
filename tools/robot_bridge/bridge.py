@@ -391,7 +391,8 @@ class Bridge:
                     max_linear_speed=float(c['max_linear_speed_m_s']), max_angular_speed=float(c['max_angular_speed_rad_s']),
                     workspace=[numbers(c[k]) for k in ('workspace_x_m', 'workspace_y_m', 'workspace_z_m')],
                     home_joints=numbers(c['home_joints']) if 'home_joints' in c else None,
-                    policy_timeout_ms=int(c.get('policy_timeout_ms', 300)), tracker=self.args.tracker)
+                    policy_timeout_ms=int(c.get('policy_timeout_ms', 300)), tracker=self.args.tracker,
+                    cameras=dict(static=self.args.static, wrist=self.args.wrist))
 
     def images(self, size):
         out = {}
@@ -438,16 +439,27 @@ class Bridge:
                 print('connection refused: %r' % error, flush=True)
                 continue
             print('client connected', flush=True)
-            while True:
+            threading.Thread(target=self._client, args=(conn,), daemon=True).start()   # (each connection its own thread:
+                                                                                        # e.g. a camera stream beside the
+                                                                                        # commands, neither waiting)
+
+    def _client(self, conn):
+        commands = False
+        while True:
+            try:
+                request = conn.recv()
+            except (EOFError, OSError):
+                break
+            commands |= request[0] == 'send'
+            try:
+                conn.send(('ok', self.handle(request)))
+            except Exception as error:          # the client gets the error; the bridge goes on
                 try:
-                    request = conn.recv()
+                    conn.send(('error', repr(error)))
                 except (EOFError, OSError):
                     break
-                try:
-                    conn.send(('ok', self.handle(request)))
-                except Exception as error:      # the client gets the error; the bridge goes on
-                    conn.send(('error', repr(error)))
-            self.hold()                         # the client is gone: the arm holds (and pauses at the teleop's timeout)
+        if commands:
+            self.hold()                         # the commanding client is gone: the arm holds (the teleop then pauses)
             print('client disconnected', flush=True)
 
     # ------------------------------------------------------------------------------------------- the page
