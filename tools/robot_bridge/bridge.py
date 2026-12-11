@@ -128,10 +128,17 @@ def state_reader(name, parent):
         out['playback_id'], out['playback_time'], out['playback_status'] = m.playback_id, m.playback_time, m.playback_status
         out['errors'] = m.current_errors.encode()[:256]
         out['seq'] += 1
+    # best effort, the newest only: a reliable subscriber that falls behind makes the teleop's publisher thread wait for
+    # it, and then no one gets a state (gaps of 0.15-0.35 s in the teleop's own stamps, 2026-12-10, without a reflex)
     node.create_subscription(TeleopState, '/teleop/state', receive,
-                             QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=10, reliability=ReliabilityPolicy.RELIABLE), raw=True)
-    while os.getppid() == parent:
-        rclpy.spin_once(node, timeout_sec=0.5)
+                             QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
+
+    def orphaned():                                     # (the bridge gone, however: this process goes too)
+        while os.getppid() == parent:
+            time.sleep(0.5)
+        os._exit(0)
+    threading.Thread(target=orphaned, daemon=True).start()
+    rclpy.spin(node)
 
 
 class Ros:
