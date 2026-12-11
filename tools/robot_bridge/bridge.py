@@ -64,6 +64,9 @@ TABLE_BAND_M = 0.015     # points this close to the table plane (or under it) ar
 VOXEL_M = 0.01
 MAX_POINTS = 400
 DEPTH_RANGE_M = (0.15, 2.0)
+DEPTH_JUMP_M = 0.02      # a mask pixel whose depth differs from a neighbour's by more is an edge pixel (flying: its depth
+                         # mixes the object's and what is behind it) and is dropped
+MASK_EDGE_PX = 2         # the mask's outline is shrunk by this much first (it overlaps the background)
 HOME_TOLERANCE_RAD, HOME_TIMEOUT_S = 0.01, 40.0
 JPEG_QUALITY = 90
 
@@ -298,7 +301,15 @@ class Bridge:
         """The mask's depth points in the base frame, without the table, in VOXEL_M voxels (at most MAX_POINTS)."""
         if mask.shape != depth.shape:
             return np.zeros((0, 3))
-        v, u = np.nonzero(mask & (depth > 0))
+        d = depth.astype(np.float32) / 1000.0
+        jump = np.zeros(d.shape, bool)                   # depth discontinuities: object / background edges
+        for a, b in (((slice(None), slice(1, None)), (slice(None), slice(None, -1))),
+                     ((slice(1, None), slice(None)), (slice(None, -1), slice(None)))):
+            j = (np.abs(d[a] - d[b]) > DEPTH_JUMP_M) & (d[a] > 0) & (d[b] > 0)
+            jump[a] |= j
+            jump[b] |= j
+        inner = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=MASK_EDGE_PX) > 0
+        v, u = np.nonzero(inner & (depth > 0) & ~jump)
         z = depth[v, u].astype(float) / 1000.0
         keep = (z > DEPTH_RANGE_M[0]) & (z < DEPTH_RANGE_M[1])
         u, v, z = u[keep], v[keep], z[keep]
