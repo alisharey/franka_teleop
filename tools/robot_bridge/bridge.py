@@ -13,7 +13,8 @@ Requests (multiprocessing.connection, one client at a time), each answered at on
     ('images', size)               the static and the wrist camera's newest color frames, RGB, the whole frame resized to
                                    size x size (cv2 INTER_AREA, as the training data: safe_rl_symbolic tools/franka_dataset.py),
                                    with their stamps
-    ('frames',)                    both cameras' newest whole color frames, RGB, by camera name (a policy that preprocesses
+    ('frames',)                    both cameras' newest whole color frames, RGB, by camera name, and the older one's stamp
+                                   (unix s): {'frames': {name: frame}, 'stamp': s} (a policy that preprocesses
                                    them itself: safe_rl_symbolic csafe/baku.py)
     ('obstacle',)                  the tracked obstacle's points (N, 3, base frame) and the stamp of the camera frame they come
                                    from, the tracker's rate and time per frame; points None while nothing is selected
@@ -434,7 +435,8 @@ class Bridge:
     def frames(self):
         with self.ros.lock:
             out = {cam: self.ros.color.get(cam) for cam in (self.args.static, self.args.wrist)}
-        return None if any(v is None for v in out.values()) else out
+            stamp = min((self.ros.stamp.get(cam) or 0.) for cam in out)
+        return None if any(v is None for v in out.values()) else dict(frames=out, stamp=stamp)
 
     def handle(self, request):
         kind = request[0]
