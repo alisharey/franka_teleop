@@ -38,6 +38,8 @@ Runs in tools/click_to_move/curobo/.venv with ROS sourced; started by robot_brid
 """
 import argparse
 import json
+import multiprocessing
+import os
 import random
 import signal
 import socket
@@ -48,6 +50,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client, Listener
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import cv2
@@ -95,16 +98,55 @@ def numbers(text):
     return [float(v) for v in text.replace(',', ' ').split()]
 
 
+# The newest /teleop/state, written by a process of its own (state_reader) and read by robot(): in this process its
+# callbacks shared Python with the cameras' and the tracker's work and fell behind it (2026-12-12: the state
+# "stale" for 0.3-0.4 s about once a second with tracking, while the teleop published it steadily). `seq` is odd while
+# a state is being written (a reader retries then); `time` is time.monotonic() at its arrival (the same clock here).
+STATE = np.dtype([('seq', '<u8'), ('time', '<f8'), ('q', '<f8', 7), ('dq', '<f8', 7), ('o_t_ee', '<f8', 16),
+                  ('gripper_width', '<f8'), ('motion_enabled', '?'), ('stamp', '<f8'), ('playback_id', '<u8'),
+                  ('playback_time', '<f8'), ('playback_status', '<u1'), ('errors', 'S256')])
+
+
+def state_reader(name, parent):
+    """The /teleop/state subscriber: each state into the shared memory `name` (STATE); ends with the bridge."""
+    shm = SharedMemory(name=name)
+    out = np.ndarray((), STATE, buffer=shm.buf)
+    rclpy.init()
+    node = rclpy.create_node('robot_bridge_state')
+    last = [0.0]
+
+    def receive(data):
+        now = time.monotonic()
+        if now - last[0] < 0.002:                       # 1 kHz topic: 500 per second
+            return
+        last[0] = now
+        m = deserialize_message(data, TeleopState)
+        out['seq'] += 1
+        out['time'], out['q'], out['dq'], out['o_t_ee'] = now, m.q, m.dq, m.o_t_ee
+        out['gripper_width'], out['motion_enabled'] = m.gripper_width, m.motion_enabled
+        out['stamp'] = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+        out['playback_id'], out['playback_time'], out['playback_status'] = m.playback_id, m.playback_time, m.playback_status
+        out['errors'] = m.current_errors.encode()[:256]
+        out['seq'] += 1
+    node.create_subscription(TeleopState, '/teleop/state', receive,
+                             QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=10, reliability=ReliabilityPolicy.RELIABLE), raw=True)
+    while os.getppid() == parent:
+        rclpy.spin_once(node, timeout_sec=0.5)
+
+
 class Ros:
-    """Color of both cameras, the static camera's aligned depth and intrinsics, and /teleop/state."""
+    """Color of both cameras, the static camera's aligned depth and intrinsics, and /teleop/state (state_reader)."""
 
     def __init__(self, static, wrist):
+        self.shm = SharedMemory(create=True, size=STATE.itemsize)
+        self.shared = np.ndarray((), STATE, buffer=self.shm.buf)
+        self.shared['seq'] = 0
+        multiprocessing.get_context('spawn').Process(target=state_reader, args=(self.shm.name, os.getpid()), daemon=True).start()
         rclpy.init()
         self.node = rclpy.create_node('robot_bridge')
         self.lock = threading.Lock()
         self.static, self.wrist = static, wrist
         self.color, self.stamp, self.depth, self.K = {}, {}, {}, None
-        self.state, self.state_time, self._last_decode = None, 0.0, 0.0
         for cam in (static, wrist):
             self.node.create_subscription(Image, '/cameras/%s/color/image_raw' % cam,
                                           lambda m, c=cam: self._image(c, m), qos_profile_sensor_data)
@@ -112,8 +154,6 @@ class Ros:
                                       qos_profile_sensor_data)
         self.node.create_subscription(CameraInfo, '/cameras/%s/color/camera_info' % static, self._info,
                                       qos_profile_sensor_data)
-        qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=10, reliability=ReliabilityPolicy.RELIABLE)
-        self.node.create_subscription(TeleopState, '/teleop/state', self._state, qos, raw=True)
         threading.Thread(target=rclpy.spin, args=(self.node,), daemon=True).start()
 
     @staticmethod
@@ -141,21 +181,20 @@ class Ros:
         with self.lock:
             self.K = np.array(m.k, float).reshape(3, 3)
 
-    def _state(self, data):
-        now = time.monotonic()
-        if now - self._last_decode < 0.002:   # 1 kHz topic: 500 per second
-            return
-        self._last_decode = now
-        s = deserialize_message(data, TeleopState)
-        sample = dict(q=list(s.q), dq=list(s.dq), o_t_ee=np.array(s.o_t_ee, float).reshape(4, 4, order='F').tolist(),
-                      gripper_width=float(s.gripper_width), motion_enabled=bool(s.motion_enabled), stamp=self._stamp(s),
-                      errors=s.current_errors, playback=(int(s.playback_id), float(s.playback_time), int(s.playback_status)))
-        with self.lock:
-            self.state, self.state_time = sample, now
-
     def robot(self):
-        with self.lock:
-            return None if self.state is None or time.monotonic() - self.state_time > STATE_STALE_S else dict(self.state)
+        """The newest /teleop/state (dict), or None if none came for STATE_STALE_S."""
+        while True:
+            seq = int(self.shared['seq'])
+            if seq % 2:
+                continue
+            m = self.shared.copy()[()]
+            if int(self.shared['seq']) == seq:
+                break
+        if seq == 0 or time.monotonic() - float(m['time']) > STATE_STALE_S:
+            return None
+        return dict(q=m['q'].tolist(), dq=m['dq'].tolist(), o_t_ee=m['o_t_ee'].reshape(4, 4, order='F').tolist(),
+                    gripper_width=float(m['gripper_width']), motion_enabled=bool(m['motion_enabled']), stamp=float(m['stamp']),
+                    errors=m['errors'].decode(), playback=(int(m['playback_id']), float(m['playback_time']), int(m['playback_status'])))
 
     def rgb_frame(self, cam):
         """For the tracker: (RGB, depth, K, stamp) of the newest color frame; depth: the aligned frame of that stamp."""
