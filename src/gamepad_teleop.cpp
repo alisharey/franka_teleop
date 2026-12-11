@@ -1766,6 +1766,10 @@ int main(int argc, char** argv) {
           // 3c. Home move (stick flick, grip released): replaces the teleop command.
           if (const uint64_t requests = input->home_requests(); requests != home_requests_seen) {
             home_requests_seen = requests;
+            if (playback.active) {  // a home request ends a path playing (it would pull the arm back afterwards)
+              playback.active = false;
+              playback.status = 5;
+            }
             if (home.active) {
               home.active = false;
               announce(3);
