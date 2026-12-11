@@ -16,9 +16,11 @@ tools/robot_bridge/robot_bridge.sh                  # EdgeTAM on this PC
 tools/robot_bridge/robot_bridge.sh --tracker merna  # EdgeTAM on merna (its bench env; TRACKER_PYTHON, TRACKER_HF_HOME)
 ```
 
-Detours and HACS's stops reach the arm as joint targets: the teleop's joint-target mode (`src/policy_input.h`
-flags bit 2, `src/gamepad_teleop.cpp` step 3a). The packet's 7 numbers are joint positions, and the teleop drives each
-joint at 10 / s × its error within its usual joint bounds, workspace fence and joint S-curve; its IK is skipped. Policy
+A detour reaches the arm as a whole timed joint path (`('path', points, dt)`, `src/policy_input.h` FPT1, sent in
+parts) that the teleop plays at 1 kHz (`src/gamepad_teleop.cpp` step 3b'), paused, resumed or aborted with
+`('playback', command)` (FPP1); its playback time and status come back in 'state'. HACS's stops reach the arm as joint
+targets: the joint-target mode (flags bit 2, step 3a), each joint driven at 10 / s × its error. Both stay within the
+teleop's usual joint bounds, workspace fence and joint S-curve; its IK is skipped. Policy
 actions stay TeleMoMa actions through the IK, as in the demonstrations.
 
 Then, in safe_rl_symbolic:

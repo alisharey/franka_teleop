@@ -189,6 +189,9 @@ class RosPublisher final : public Publisher {
     m.nullspace_weight = sample.nullspace_weight;
     m.ik_strict_used = sample.ik_strict_used;
     m.commanded_dq = sample.commanded_dq;
+    m.playback_id = sample.playback_id;
+    m.playback_time = sample.playback_time_s;
+    m.playback_status = sample.playback_status;
 
     m.axes.assign(sample.axes.begin(), sample.axes.begin() + sample.axis_count);
     m.buttons.assign(sample.buttons.begin(), sample.buttons.begin() + sample.button_count);

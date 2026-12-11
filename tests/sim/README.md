@@ -30,10 +30,16 @@ g++ /tmp/simbuild/*.o -o /tmp/sim_teleop -Wl,--wrap=ioctl -lpthread
 tests/sim/run_sim_session.sh /tmp/sim_teleop /tmp/simrun   # about 30 s, real time
 tests/sim/run_policy_session.sh /tmp/sim_teleop /tmp/simrun_policy   # input=policy: TeleMoMa actions over UDP
 tests/sim/run_joint_session.sh /tmp/sim_teleop /tmp/simrun_joint     # input=policy: joint targets (flags bit 2)
+tests/sim/run_path_session.sh /tmp/sim_teleop /tmp/simrun_path       # input=policy: path playback (FPT1 / FPP1)
 ```
 
+`run_path_session.sh` (`fake_policy_path.py`, `check_path_trace.py`) checks path playback, as safe_rl_symbolic's HACS
+plays its detours: a path in 3 parts followed within 0.0003 rad and ended at its last point; a pause stops on the path and
+holds, a resume finishes it; a path starting 0.2 rad from the arm is refused; an abort stops on the path; at most 1 rad/s.
+Last run 2026-12-12 (libfranka 0.19's rate limiter): all pass; run_joint_session.sh and run_policy_session.sh all pass.
+
 `run_joint_session.sh` (`fake_policy_joint.py`, `check_joint_trace.py`) checks the joint-target mode that
-safe_rl_symbolic's real environment uses for detours and stops: a held target reached with the other joints still and
+safe_rl_symbolic's real environment uses for its stops: a held target reached with the other joints still and
 at most 1 rad/s; a moving target sent 0.1 s ahead tracked within 0.005 rad; a target past joint 7's limit stopped 0.07 rad
 short of it without a reflex (driven at full speed into the limit before the stoppable-speed cap, it tripped the
 simulated FR3's joint velocity reflex); one TeleMoMa action afterwards moves 2 cm; the arm stops when packets stop.

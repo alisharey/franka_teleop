@@ -399,6 +399,9 @@ class TeleopInput {
   [[nodiscard]] virtual uint64_t home_requests() const { return 0; }
   // A joint-position target instead of a twist (policy input, flags bit 2); false = none.
   [[nodiscard]] virtual bool joint_target(std::array<double, 7>& /*q*/) const { return false; }
+  // A timed joint path to play back and its playback commands (the policy input; src/policy_input.h).
+  [[nodiscard]] virtual std::shared_ptr<const policy_link::Path> path() const { return nullptr; }
+  [[nodiscard]] virtual bool playback_command(policy_link::Command& /*command*/) const { return false; }
   virtual void snapshot(telemetry::Sample& sample) const = 0;
 };
 
@@ -784,6 +787,8 @@ class PolicyTeleopInput final : public TeleopInput {
     if (receiver_.latest(packet)) {  // keeps the previous one if the reader holds the lock
       packet_ = packet;
     }
+    receiver_.latest_path(path_);  // (likewise)
+    receiver_.latest_command(command_);
     for (size_t row = 0; row < 3; ++row) {
       for (size_t col = 0; col < 3; ++col) robot_rotation_[row * 3 + col] = state.O_T_EE[col * 4 + row];
       robot_position_[row] = state.O_T_EE[12 + row];
@@ -881,6 +886,12 @@ class PolicyTeleopInput final : public TeleopInput {
     return true;
   }
 
+  [[nodiscard]] std::shared_ptr<const policy_link::Path> path() const override { return path_; }
+  [[nodiscard]] bool playback_command(policy_link::Command& command) const override {
+    command = command_;
+    return command_.sequence != 0;
+  }
+
   [[nodiscard]] uint64_t take_gripper_action() override { return gripper_action_sequence_.exchange(0); }
   [[nodiscard]] int gripper_action() const override { return gripper_action_.load(); }
   [[nodiscard]] uint64_t gripper_command_count() const override { return gripper_command_count_.load(); }
@@ -908,6 +919,8 @@ class PolicyTeleopInput final : public TeleopInput {
   const Config& config_;
   policy_link::Receiver receiver_;
   policy_link::Packet packet_;
+  std::shared_ptr<const policy_link::Path> path_;
+  policy_link::Command command_;
   uint64_t last_sequence_{0};
   bool have_sender_{false};
   uint64_t sender_session_{0};
@@ -1078,6 +1091,8 @@ constexpr double kMaximumJointSpeedRad_s = 1.0;
 // joint's error [1/s]. A target moving at v is followed v / gain behind (0.1 s), so a
 // sender following a path sends its point 0.1 s ahead (safe_rl_symbolic csafe/real_env.py).
 constexpr double kJointTargetGain_1_s = 10.0;
+// A played path must start this close to the arm (HACS holds the arm while cuRobo plans it from there).
+constexpr double kPathStartToleranceRad = 0.05;
 // Null-space (elbow) motion fades in between 0 and this fraction of full stick,
 // so the elbow never moves by itself while the sticks are idle.
 constexpr double kNullspaceFullActivity = 0.1;
@@ -1480,6 +1495,22 @@ int main(int argc, char** argv) {
       double duration_s{0.0};
       double elapsed_s{0.0};
     } home;
+    // Path playback (policy input, src/policy_input.h: a detour's whole timed joint path from
+    // safe_rl_symbolic's HACS): `time_s` along the path advances at `rate` (0..1) x real time;
+    // pause / resume / abort set `target`, and the rate follows it within
+    // kJointShaperAccelerationRad_s2 along the path's fastest joint, so a pause stops on the path.
+    struct Playback {
+      std::shared_ptr<const policy_link::Path> path;
+      uint64_t id_seen{0};
+      uint64_t command_seen{0};
+      double time_s{0.0};
+      double rate{0.0};
+      double target{0.0};
+      double rate_acceleration{0.0};  // 1/s^2
+      bool active{false};
+      bool aborting{false};
+      uint8_t status{0};  // TeleopState PLAYBACK_*: 0 none, 1 playing, 2 paused, 3 done, 4 refused, 5 aborted, 6 reflex
+    } playback;
     uint64_t home_requests_seen = input->home_requests();
     std::atomic<int> home_event{0};  // 1 started, 2 arrived, 3 cancelled, 4 no home saved
     std::atomic<uint64_t> home_event_count{0};
@@ -1647,16 +1678,18 @@ int main(int argc, char** argv) {
           //     limit's margin (the IK's limit repulsion does this in the other mode;
           //     without it a joint driven into its limit at 1 rad/s tripped the simulated
           //     FR3's joint velocity reflex, tests/sim/run_joint_session.sh).
+          auto bounded_joint = [&](size_t joint, double velocity) {
+            const double up = std::min(upper[joint],
+                                       stoppable_speed(kJointUpperRad[joint] - kJointLimitMarginRad - state.q[joint],
+                                                       kJointShaperAccelerationRad_s2, kJointShaperJerkRad_s3));
+            const double down = std::max(lower[joint],
+                                         -stoppable_speed(state.q[joint] - kJointLowerRad[joint] - kJointLimitMarginRad,
+                                                          kJointShaperAccelerationRad_s2, kJointShaperJerkRad_s3));
+            return std::clamp(velocity, std::min(down, 0.0), std::max(up, 0.0));
+          };
           if (std::array<double, 7> goal{}; motion_enabled && input->joint_target(goal)) {
             for (size_t joint = 0; joint < 7; ++joint) {
-              const double up = std::min(upper[joint],
-                                         stoppable_speed(kJointUpperRad[joint] - kJointLimitMarginRad - state.q[joint],
-                                                         kJointShaperAccelerationRad_s2, kJointShaperJerkRad_s3));
-              const double down = std::max(lower[joint],
-                                           -stoppable_speed(state.q[joint] - kJointLowerRad[joint] - kJointLimitMarginRad,
-                                                            kJointShaperAccelerationRad_s2, kJointShaperJerkRad_s3));
-              joint_velocity[joint] = std::clamp(kJointTargetGain_1_s * (goal[joint] - state.q[joint]), std::min(down, 0.0),
-                                                 std::max(up, 0.0));
+              joint_velocity[joint] = bounded_joint(joint, kJointTargetGain_1_s * (goal[joint] - state.q[joint]));
             }
             const std::array<double, 42> jacobian = model.zeroJacobian(franka::Frame::kEndEffector, state);
             const double scale = fence_scale(state, config, workspace, jacobian, joint_velocity);
@@ -1664,6 +1697,70 @@ int main(int argc, char** argv) {
               value *= scale;
             }
             applied_fence_scale = scale;
+          }
+
+          // 3b'. Path playback (policy input): a new path is played if it starts within
+          //      kPathStartToleranceRad of the arm and stays kJointLimitMarginRad inside every
+          //      joint limit, else refused. Each tick each joint goes at the path's velocity at
+          //      `time_s` (x the rate) plus kJointTargetGain_1_s x its distance from the path's
+          //      position there, within the bounds of 3a, the gripper kept in the box as in 3b;
+          //      then the joint S-curve and robot limits of step 4. It does not need the policy's
+          //      actions (the deadman is for those); a reflex ends it (the catch below).
+          if (std::shared_ptr<const policy_link::Path> path = input->path(); path && path->id != playback.id_seen) {
+            playback.id_seen = path->id;
+            bool valid = true;
+            for (size_t joint = 0; joint < 7; ++joint) {
+              valid = valid && std::abs(path->points.front()[joint] - state.q[joint]) <= kPathStartToleranceRad;
+            }
+            double fastest = 0.0;  // rad/s, the path's fastest joint at rate 1
+            for (size_t k = 0; k < path->points.size(); ++k) {
+              for (size_t joint = 0; joint < 7; ++joint) {
+                const double q = path->points[k][joint];
+                valid = valid && q >= kJointLowerRad[joint] + kJointLimitMarginRad && q <= kJointUpperRad[joint] - kJointLimitMarginRad;
+                if (k > 0) {
+                  fastest = std::max(fastest, std::abs(q - path->points[k - 1][joint]) / path->dt);
+                }
+              }
+            }
+            playback = {path, playback.id_seen, playback.command_seen, 0.0, 1.0, 1.0,
+                        kJointShaperAccelerationRad_s2 / std::max(fastest, 1e-6), valid, false,
+                        static_cast<uint8_t>(valid ? 1 : 4)};
+          }
+          if (policy_link::Command command; playback.active && input->playback_command(command) &&
+                                            command.id == playback.path->id && command.sequence != playback.command_seen) {
+            playback.command_seen = command.sequence;
+            playback.target = command.command == 1 ? 1.0 : 0.0;
+            playback.aborting = command.command == 2;
+            playback.status = command.command == 0 ? 2 : command.command == 1 ? 1 : 5;
+          }
+          if (playback.active && !stopping && !reengage_required) {
+            const policy_link::Path& path = *playback.path;
+            const double dt = period.toSec();
+            const double step = playback.rate_acceleration * dt;
+            playback.rate = std::clamp(playback.target, playback.rate - step, playback.rate + step);
+            const double end_s = path.dt * static_cast<double>(path.points.size() - 1);
+            playback.time_s = std::min(playback.time_s + playback.rate * dt, end_s);
+            const size_t k = std::min(static_cast<size_t>(playback.time_s / path.dt), path.points.size() - 2);
+            const double f = std::clamp(playback.time_s / path.dt - static_cast<double>(k), 0.0, 1.0);
+            const bool ended = playback.time_s >= end_s || (playback.aborting && playback.rate <= 0.0);
+            for (size_t joint = 0; joint < 7; ++joint) {
+              const double from = path.points[k][joint];
+              const double to = path.points[k + 1][joint];
+              const double velocity = ended ? 0.0 : playback.rate * (to - from) / path.dt;
+              joint_velocity[joint] = bounded_joint(joint, velocity + kJointTargetGain_1_s * (from + f * (to - from) - state.q[joint]));
+            }
+            const std::array<double, 42> jacobian = model.zeroJacobian(franka::Frame::kEndEffector, state);
+            const double scale = fence_scale(state, config, workspace, jacobian, joint_velocity);
+            for (double& value : joint_velocity) {
+              value *= scale;
+            }
+            applied_fence_scale = scale;
+            if (ended) {
+              playback.active = false;
+              if (!playback.aborting) {
+                playback.status = 3;
+              }
+            }
           }
 
           // 3c. Home move (stick flick, grip released): replaces the teleop command.
@@ -1733,6 +1830,9 @@ int main(int argc, char** argv) {
           sample.nullspace_weight = nullspace_weight;
           sample.ik_strict_used = strict_used;
           sample.commanded_dq = limited;
+          sample.playback_id = playback.id_seen;
+          sample.playback_time_s = playback.time_s;
+          sample.playback_status = playback.status;
           input->snapshot(sample);
           sample.gripper_command = static_cast<uint8_t>(input->gripper_action());
           sample.gripper_command_count = input->gripper_command_count();
@@ -1782,6 +1882,10 @@ int main(int argc, char** argv) {
       }
       robot.automaticErrorRecovery();
       shaper = TwistShaper{};
+      if (playback.active) {
+        playback.active = false;
+        playback.status = 6;
+      }
       if (home.active) {
         home.active = false;
         announce(3);

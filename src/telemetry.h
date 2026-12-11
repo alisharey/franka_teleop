@@ -59,6 +59,9 @@ struct Sample {
   std::array<double, 6> shaped_twist{};
   std::array<double, 7> ik_dq{};
   std::array<double, 7> commanded_dq{};
+  uint64_t playback_id{};      // the policy's played path (0: none yet)
+  double playback_time_s{};    // time along it [s]
+  uint8_t playback_status{};   // TeleopState PLAYBACK_*
   // Input device: 0 = gamepad, 1 = Meta Quest (then `quest` is filled and the
   // axes/buttons below carry the Quest's, see ros_telemetry.cpp), 2 = policy
   // (quest.action/target/movement_enabled/reading_* only, no axes/buttons).

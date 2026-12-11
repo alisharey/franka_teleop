@@ -79,6 +79,16 @@ float64 fence_scale           # factor the fence applied to the IK solution (1 =
 float64 nullspace_weight      # posture-pull activity (0..1)
 bool ik_strict_used           # the exact-direction solution replaced the detour one
 float64[7] commanded_dq       # joint velocities sent to the robot after shaping and rate limiting
+uint64 playback_id            # policy input: the timed joint path last received (src/policy_input.h; 0 = none)
+float64 playback_time         # time along it [s] (advances at the playback rate)
+uint8 playback_status         # see constants
+uint8 PLAYBACK_NONE=0
+uint8 PLAYBACK_PLAYING=1
+uint8 PLAYBACK_PAUSED=2
+uint8 PLAYBACK_DONE=3
+uint8 PLAYBACK_REFUSED=4      # not started: its start is not the arm's joints, or it leaves the joint limits
+uint8 PLAYBACK_ABORTED=5
+uint8 PLAYBACK_REFLEX=6       # ended by a reflex
 
 # ---- Gamepad: raw Linux joystick values ----
 int16[] axes                  # -32767..32767

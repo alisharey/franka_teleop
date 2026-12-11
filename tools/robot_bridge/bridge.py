@@ -20,6 +20,10 @@ Requests (multiprocessing.connection, one client at a time), each answered at on
     ('send', action, enabled, grip[, joint])  one packet to the teleop (action: TeleMoMa (7), gripper 1 open / 0
                                    closed; joint: action = 7 joint positions, the teleop's joint-target mode)
     ('home',)                      the teleop's saved home pose (as vla/baku/deploy.py): returns when there, raises otherwise
+    ('path', points, dt)           a timed joint path (N x 7, dt s apart, from the arm's joints) the teleop plays at 1 kHz
+                                   (src/policy_input.h FPT1); returns its id; 'state' has 'playback': (id, time along it,
+                                   status: TeleopState PLAYBACK_*)
+    ('playback', command)          pause, resume or abort the path last sent (FPP1)
 
 The obstacle: clicked on the page (http://localhost:--web-port) in the static camera's view; EdgeTAM tracks it
 (tools/click_to_move/tracker.py) on this PC (--tracker local), not at all (--tracker none: runs without obstacles) or on
@@ -57,6 +61,10 @@ from franka_teleop.msg import TeleopState
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools' / 'click_to_move'))
 PACKET = struct.Struct('<4sIQQ7d')  # src/policy_input.h
+PATH_HEADER = struct.Struct('<4sIQIId')   # a path part (src/policy_input.h FPT1), then count x 7 doubles
+PATH_PART = 1000                          # points per part (src/policy_input.h kMaxPartPoints)
+COMMAND = struct.Struct('<4sIQQ')         # a playback command (FPP1)
+PLAYBACK = {'pause': 0, 'resume': 1, 'abort': 2}
 AUTHKEY = b'franka-bridge'
 TRACKER_AUTHKEY = b'franka-tracker'
 STATE_STALE_S = 0.3
@@ -140,7 +148,7 @@ class Ros:
         s = deserialize_message(data, TeleopState)
         sample = dict(q=list(s.q), dq=list(s.dq), o_t_ee=np.array(s.o_t_ee, float).reshape(4, 4, order='F').tolist(),
                       gripper_width=float(s.gripper_width), motion_enabled=bool(s.motion_enabled), stamp=self._stamp(s),
-                      errors=s.current_errors)
+                      errors=s.current_errors, playback=(int(s.playback_id), float(s.playback_time), int(s.playback_status)))
         with self.lock:
             self.state, self.state_time = sample, now
 
@@ -268,6 +276,7 @@ class Bridge:
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp = ('127.0.0.1', int(self.teleop.get('policy_port', 47820)))
         self.sequence, self.session, self.home_requests = 0, random.getrandbits(32) | 1, 0
+        self.path_id, self.command_sequence = self.session << 20, 0     # (paths: new ids per sender session)
         if args.tracker == 'none':
             self.tracker = NoTracker()
         elif args.tracker == 'local':
@@ -352,6 +361,23 @@ class Bridge:
                                        (self.session << 32) | (self.home_requests & 0xFFFFFFFF),
                                        *[float(v) for v in action]), self.udp)
 
+    def path(self, points, dt):
+        """A timed joint path for the teleop to play (its points dt apart; the first one the arm's joints); returns its
+        id (the teleop's playback state in 'state': (id, time along it, status))."""
+        points = np.asarray(points, '<f8').reshape(-1, 7)
+        self.path_id += 1
+        for first in range(0, len(points), PATH_PART):
+            part = points[first:first + PATH_PART]
+            self.socket.sendto(PATH_HEADER.pack(b'FPT1', len(points), self.path_id, first, len(part), float(dt)) + part.tobytes(),
+                               self.udp)
+        return self.path_id
+
+    def playback(self, command):
+        """pause, resume or abort the path last sent."""
+        self.command_sequence += 1
+        self.socket.sendto(COMMAND.pack(b'FPP1', PLAYBACK[command], self.path_id, self.command_sequence), self.udp)
+        return True
+
     def hold(self):
         self.send(np.zeros(7), False)
 
@@ -419,6 +445,10 @@ class Bridge:
         if kind == 'send':
             self.send(*request[1:])
             return True
+        if kind == 'path':
+            return self.path(*request[1:])
+        if kind == 'playback':
+            return self.playback(request[1])
         if kind == 'images':
             return self.images(int(request[1]))
         if kind == 'obstacle':
