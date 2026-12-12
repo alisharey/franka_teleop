@@ -45,7 +45,9 @@ CAMERAS=$!
 # the bridge's Python: rclpy from ROS, numpy, OpenCV, torch + transformers for a local EdgeTAM (BRIDGE_PYTHON; default
 # this repository's click_to_move venv; safe_rl_symbolic's real/start.sh passes its own HACS environment)
 BRIDGE_PYTHON=${BRIDGE_PYTHON:-tools/click_to_move/curobo/.venv/bin/python}
-setsid "$BRIDGE_PYTHON" tools/robot_bridge/bridge.py --tracker "$TRACKER" "${ARGS[@]}" > "log/bridge_$STAMP.log" 2>&1 &
+# the teleop's settings (TELEOP_CONFIG; default config/teleop.conf; safe_rl_symbolic's real/start.sh passes its own copy)
+TELEOP_CONFIG=${TELEOP_CONFIG:-config/teleop.conf}
+setsid "$BRIDGE_PYTHON" tools/robot_bridge/bridge.py --tracker "$TRACKER" --teleop-config "$TELEOP_CONFIG" "${ARGS[@]}" > "log/bridge_$STAMP.log" 2>&1 &
 BRIDGE=$!
 cleanup() {
   kill -TERM "$BRIDGE" 2> /dev/null  # a background python ignores SIGINT
@@ -57,4 +59,4 @@ cleanup() {
 trap cleanup EXIT
 trap ':' INT
 echo "Bridge: 127.0.0.1:47930, obstacle page http://localhost:8790 (logs: log/bridge*_$STAMP.log). Keep the robot's stop button in reach."
-install/franka_teleop/lib/franka_teleop/gamepad_teleop --config config/teleop.conf --input policy --enable-motion
+install/franka_teleop/lib/franka_teleop/gamepad_teleop --config "$TELEOP_CONFIG" --input policy --enable-motion
