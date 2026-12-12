@@ -43,6 +43,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -193,10 +194,21 @@ class Recorder:
         return self._post('/api/record', {'action': 'stop'}).get('id')
 
 
+def checkpoint_step(path):
+    """The training step of a snapshot named <step>.pt or <name>_<steps>k.pt (e.g. 40000.pt, unstack_80demos_12.4k.pt)."""
+    stem = Path(path).stem
+    if stem.isdigit():
+        return int(stem)
+    match = re.search(r'(\d+(?:\.\d+)?)k$', stem)
+    return int(float(match.group(1)) * 1000) if match else 0
+
+
 def checkpoint_label(path):
     path = Path(path)
     step = path.stem
-    label = '%sk' % (int(step) // 1000) if step.isdigit() and int(step) % 1000 == 0 else step
+    if not step.isdigit():   # a named snapshot (microwave_40k.pt): its name
+        return step, step
+    label = '%sk' % (int(step) // 1000) if int(step) % 1000 == 0 else step
     return '%s / %s' % (path.parents[1].name, label), label
 
 
@@ -225,7 +237,7 @@ class Server:
     # ------------------------------------------------------------ helpers
     def checkpoints(self):
         found = sorted(Path(self.args.runs).glob('*/snapshot/*.pt'),
-                       key=lambda p: (p.parents[1].name, int(p.stem) if p.stem.isdigit() else 0))
+                       key=lambda p: (p.parents[1].name, checkpoint_step(p)))
         return [{'path': str(p), 'label': checkpoint_label(p)[0]} for p in found]
 
     def robot_status(self):
