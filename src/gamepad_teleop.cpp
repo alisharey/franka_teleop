@@ -260,8 +260,8 @@ struct Config {
 }
 
 void validate_input(const Config& config) {
-  if (config.input != "gamepad" && config.input != "quest" && config.input != "policy") {
-    throw std::runtime_error("input must be 'gamepad', 'quest' or 'policy'");
+  if (config.input != "gamepad" && config.input != "quest" && config.input != "policy" && config.input != "live") {
+    throw std::runtime_error("input must be 'gamepad', 'quest', 'policy' or 'live'");
   }
   if (config.policy_port < 1 || config.policy_port > 65535 || config.policy_timeout_ms <= 0) {
     throw std::runtime_error("policy_port must be 1..65535 and policy_timeout_ms positive");
@@ -878,6 +878,10 @@ class PolicyTeleopInput final : public TeleopInput {
     return twist;
   }
 
+  // For input = live: the newest packet's sequence, and the gripper state another input commanded.
+  [[nodiscard]] uint64_t sequence() const { return packet_.sequence; }
+  void sync_gripper(int action) { gripper_action_.store(action); }
+
   [[nodiscard]] bool joint_target(std::array<double, 7>& q) const override {
     if (!deadman_pressed() || !joint_mode_) {
       return false;
@@ -937,6 +941,71 @@ class PolicyTeleopInput final : public TeleopInput {
   telemoma::Mat3 target_rotation_{1, 0, 0, 0, 1, 0, 0, 0, 1};
   telemoma::Vec3 rotation_error_{};
   std::array<double, 7> action_{0, 0, 0, 0, 0, 0, 1};
+  std::atomic<int> gripper_action_{0};
+  std::atomic<uint64_t> gripper_action_sequence_{0};
+  std::atomic<uint64_t> gripper_command_count_{0};
+};
+
+// Live imitation (input = live; vla/baku/live/actor.py): the policy's UDP actions drive the arm as with
+// input = policy, and squeezing the Quest's grip takes over (the Quest drives as with input = quest). Releasing
+// the grip hands back: the policy drives again from its first action that arrives after the release (its target
+// is built from the pose at that moment, so nothing jumps). /teleop/quest carries the Quest's side always
+// (movement_enabled = the human is driving). The home pose is requested by the actor only (it ends the episode
+// on the stick flick), joint targets and path playback are not used.
+class LiveTeleopInput final : public TeleopInput {
+ public:
+  explicit LiveTeleopInput(const Config& config) : quest_(config), policy_(config) {}
+
+  void start() override {
+    quest_.start();
+    policy_.start();
+  }
+
+  void tick(const franka::RobotState& state, double gripper_open_fraction) override {
+    quest_.tick(state, gripper_open_fraction);
+    policy_.tick(state, gripper_open_fraction);
+    const bool human = quest_.deadman_pressed();
+    if (human_ && !human) {
+      sequence_at_release_ = policy_.sequence();
+    }
+    human_ = human;
+    policy_drives_ = !human_ && policy_.sequence() != sequence_at_release_;
+    // One gripper state for both: the Quest's trigger always; the policy's only while it drives.
+    const bool from_quest = quest_.take_gripper_action() != 0U;
+    const bool from_policy = policy_.take_gripper_action() != 0U && policy_drives_ && !from_quest;
+    if (from_quest || from_policy) {
+      gripper_action_.store(from_quest ? quest_.gripper_action() : policy_.gripper_action());
+      gripper_action_sequence_.fetch_add(1);
+      gripper_command_count_.fetch_add(1);
+    }
+    policy_.sync_gripper(gripper_action_.load());
+  }
+
+  [[nodiscard]] bool healthy() const override { return quest_.healthy() && policy_.healthy(); }
+  [[nodiscard]] std::string fault_reason() const override { return quest_.fault_reason() + policy_.fault_reason(); }
+  [[nodiscard]] uint64_t home_requests() const override { return policy_.home_requests(); }
+  [[nodiscard]] bool deadman_pressed() const override {
+    return human_ || (policy_drives_ && policy_.deadman_pressed());
+  }
+  [[nodiscard]] bool rotation_modifier_pressed() const override { return false; }
+  [[nodiscard]] double speed_scale() const override { return 1.0; }
+  [[nodiscard]] std::array<double, 6> command_twist(const Config& config) const override {
+    if (human_) {
+      return quest_.command_twist(config);
+    }
+    return policy_drives_ ? policy_.command_twist(config) : std::array<double, 6>{};
+  }
+  [[nodiscard]] uint64_t take_gripper_action() override { return gripper_action_sequence_.exchange(0); }
+  [[nodiscard]] int gripper_action() const override { return gripper_action_.load(); }
+  [[nodiscard]] uint64_t gripper_command_count() const override { return gripper_command_count_.load(); }
+  void snapshot(telemetry::Sample& sample) const override { quest_.snapshot(sample); }
+
+ private:
+  QuestTeleopInput quest_;
+  PolicyTeleopInput policy_;
+  bool human_{false};
+  bool policy_drives_{false};
+  uint64_t sequence_at_release_{0};  // (0 = no packet yet: the policy waits for its first one)
   std::atomic<int> gripper_action_{0};
   std::atomic<uint64_t> gripper_action_sequence_{0};
   std::atomic<uint64_t> gripper_command_count_{0};
@@ -1405,6 +1474,8 @@ int main(int argc, char** argv) {
       input = std::make_unique<QuestTeleopInput>(config);
     } else if (config.input == "policy") {
       input = std::make_unique<PolicyTeleopInput>(config);
+    } else if (config.input == "live") {
+      input = std::make_unique<LiveTeleopInput>(config);
     } else {
       input = std::make_unique<JoystickInput>(config);
     }
@@ -1414,6 +1485,9 @@ int main(int argc, char** argv) {
                    "grip-press pose plus the controller's motion since); releasing it pauses. TRIGGER toggles\n"
                    "the gripper. B (grip released) re-sets \"forward\" to how you hold the controller now.\n"
                    "Ctrl-C ends control.\n";
+    } else if (config.input == "live") {
+      std::cout << "Live imitation: the arm follows the policy's actions (vla/baku/live/actor.py); squeezing the\n"
+                   "Quest's GRIP takes over, releasing it hands back to the policy. Ctrl-C ends control.\n";
     } else if (config.input == "policy") {
       std::cout << "The arm follows the policy's actions while they arrive with 'enabled' set; it pauses\n"
                    "when they stop for policy_timeout_ms. Keep the robot's stop button in reach.\n"
@@ -1520,7 +1594,7 @@ int main(int argc, char** argv) {
       home_event_count.fetch_add(1);
     };
     std::optional<std::jthread> announcer;  // the control loop must not print
-    if (config.input == "quest" || config.input == "policy") {
+    if (config.input == "quest" || config.input == "policy" || config.input == "live") {
       announcer.emplace([&home_event, &home_event_count, &home_duration_s,
                         quest = config.input == "quest"](const std::stop_token& stop) {
         uint64_t seen = 0;

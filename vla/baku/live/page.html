@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live imitation</title>
+<style>
+  /* the recorder page's look (web/index.html) */
+  :root { --bg: #f6f6f4; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --line: #e2e1dc;
+          --accent: #2f6fdb; --ok: #1f8a4c; --warn: #b7791f; --rec: #d63a2f; --chip: #efeeea; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151514; --panel: #1e1e1c; --text: #ecebe6; --muted: #9a9993; --line: #2e2e2b;
+            --accent: #6c9cf0; --ok: #4cc27f; --warn: #e0a84a; --rec: #f0584c; --chip: #2a2a27; } }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px 20px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  h1 { font-size: 17px; margin: 0 12px 0 0; font-weight: 650; }
+  h2 { font-size: 14px; margin: 0 0 10px; font-weight: 650; }
+  main { padding: 18px 20px 40px; display: grid; gap: 18px; max-width: 1200px; margin: 0 auto; }
+  .chip { background: var(--chip); border-radius: 999px; padding: 3px 10px; font-size: 12.5px; color: var(--muted); }
+  .chip b { color: var(--text); font-weight: 600; }
+  .chip.good b { color: var(--ok); } .chip.bad b { color: var(--rec); } .chip.warn b { color: var(--warn); }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
+  label { font-size: 12px; color: var(--muted); display: grid; gap: 4px; }
+  input[type=text], select { padding: 7px 9px; border-radius: 7px; border: 1px solid var(--line);
+                             background: var(--bg); color: var(--text); font: inherit; }
+  button { padding: 7px 14px; border-radius: 7px; border: 1px solid var(--line); background: var(--chip);
+           color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.on { background: var(--text); color: var(--panel); border-color: var(--text); }
+  button:disabled { opacity: .45; cursor: default; }
+  .driver { font-size: 30px; font-weight: 700; min-width: 240px; }
+  .driver.you { color: var(--accent); } .driver.policy { color: var(--ok); } .driver.wait { color: var(--warn); }
+  .msg { color: var(--muted); margin-top: 8px; } .err { color: var(--rec); margin-top: 4px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+  .nums { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .nums div { background: var(--chip); border-radius: 8px; padding: 8px 10px; }
+  .nums span { display: block; font-size: 12px; color: var(--muted); }
+  .nums b { font-size: 18px; font-variant-numeric: tabular-nums; }
+  .cams { display: flex; gap: 12px; } .cams img { width: 50%; image-rendering: pixelated; border-radius: 7px; background: #000; aspect-ratio: 1; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  tr.gone td { color: var(--muted); text-decoration: line-through; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Live imitation</h1>
+  <span class="chip" id="c-learner">learner <b>…</b></span>
+  <span class="chip" id="c-robot">robot <b>…</b></span>
+  <span class="chip" id="c-quest">Quest <b>…</b></span>
+  <span class="chip" id="c-cams">cameras <b>…</b></span>
+</header>
+<main>
+  <section class="panel">
+    <h2>Task <span id="task-now" class="chip"></span></h2>
+    <div class="row">
+      <label>Continue a task <select id="tasks"></select></label>
+      <button id="open">Open</button>
+      <span style="color:var(--muted)">or a new one:</span>
+      <label>Name (a-z, 0-9, _) <input type="text" id="name" size="16"></label>
+      <label style="flex:1">Instruction <input type="text" id="text" placeholder="what the robot should do" style="width:100%"></label>
+      <button id="create">Create</button>
+    </div>
+  </section>
+  <section class="panel">
+    <div class="row" style="align-items:center">
+      <div class="driver" id="driver">—</div>
+      <label>Next start
+        <span><button id="n-human">You</button> <button id="n-policy">Policy</button></span></label>
+      <button class="primary" id="start">Start (A)</button>
+      <button id="keep">End, keep (stick down)</button>
+      <button id="drop">End, discard</button>
+      <button id="home">Home</button>
+      <button id="save">Save weights</button>
+      <button id="train">Stop training</button>
+    </div>
+    <div class="msg" id="msg"></div><div class="err" id="err"></div>
+  </section>
+  <div class="grid">
+    <section class="panel">
+      <h2>Learner</h2>
+      <div class="nums">
+        <div><span>updates</span><b id="l-step">–</b></div>
+        <div><span>updates / s</span><b id="l-ups">–</b></div>
+        <div><span>loss</span><b id="l-loss">–</b></div>
+        <div><span>answer, ms</span><b id="l-ms">–</b></div>
+        <div><span>episodes</span><b id="l-eps">–</b></div>
+        <div><span>your steps</span><b id="l-human">–</b></div>
+        <div><span>training rows</span><b id="l-rows">–</b></div>
+        <div><span>step of episode</span><b id="l-epstep">–</b></div>
+      </div>
+      <h2 style="margin-top:16px">Last episodes</h2>
+      <table><thead><tr><th>id</th><th>started by</th><th>steps</th><th>yours</th><th>rows</th><th></th></tr></thead>
+        <tbody id="episodes"></tbody></table>
+    </section>
+    <section class="panel">
+      <h2>What the policy sees</h2>
+      <div class="cams" id="cams"></div>
+    </section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const post = (path, body) => fetch(path, {method: 'POST', body: JSON.stringify(body || {})}).then(r => r.json())
+  .then(r => { if (!r.ok) $('err').textContent = r.error; refresh(); });
+const chip = (id, text, kind) => { $(id).className = 'chip ' + kind; $(id).querySelector('b').textContent = text; };
+const num = (v, d = 0) => v == null ? '–' : Number(v).toFixed(d);
+let keys = null, tasks = '', training;
+async function refresh() {
+  let s;
+  try { s = await (await fetch('/api/status')).json(); } catch (e) { $('msg').textContent = 'the actor does not answer'; return; }
+  const l = s.learner || {};
+  chip('c-learner', l.error ? 'not connected' : l.task ? (l.training === false ? 'training stopped: ' : 'training ') + l.task : 'connected', l.error ? 'bad' : 'good');
+  chip('c-robot', !s.robot.connected ? 'no teleop' : s.robot.at_home ? 'at home' : s.robot.moving ? 'moving' : 'still',
+       s.robot.connected ? 'good' : 'bad');
+  chip('c-quest', !s.quest ? 'no reading' : !s.quest.fresh ? 'stale' : s.quest.squeezed ? 'grip squeezed' : 'ready',
+       s.quest && s.quest.fresh ? 'good' : 'bad');
+  const ages = Object.values(s.cameras);
+  chip('c-cams', ages.every(a => a != null && a < 0.5) ? 'live' : 'stale', ages.every(a => a != null && a < 0.5) ? 'good' : 'bad');
+  $('task-now').textContent = s.task ? s.task.name + ': "' + s.task.text + '"' : 'none open';
+  const list = JSON.stringify(s.tasks);
+  if (list !== tasks) {
+    tasks = list;
+    $('tasks').innerHTML = s.tasks.map(t => `<option value="${t.name}">${t.name}: ${t.text}</option>`).join('');
+  }
+  const d = $('driver');
+  d.textContent = s.state === 'running' ? ({you: 'YOU drive', policy: 'POLICY drives', paused: 'paused (grip released)',
+    'handing back': 'handing back…'}[s.driver] || 'starting…') : s.state === 'homing' ? 'going home' : s.state === 'opening' ? 'opening…' : 'idle';
+  d.className = 'driver ' + (s.state !== 'running' ? '' : s.driver === 'you' ? 'you' : s.driver === 'policy' ? 'policy' : 'wait');
+  $('n-human').className = s.next_start === 'human' ? 'on' : '';
+  $('n-policy').className = s.next_start === 'policy' ? 'on' : '';
+  const idle = s.state === 'idle', running = s.state === 'running';
+  $('start').disabled = !idle || !s.task; $('home').disabled = !idle; $('open').disabled = $('create').disabled = !idle;
+  $('keep').disabled = $('drop').disabled = !running; $('save').disabled = !s.task;
+  $('msg').textContent = s.message; $('err').textContent = s.error || l.error || '';
+  $('l-step').textContent = num(l.step); $('l-ups').textContent = l.training === false ? 'stopped' : num(l.updates_per_s, 1);
+  training = l.training; $('train').disabled = training === undefined;   // (undefined: no learner, or one without the switch)
+  $('train').textContent = training === false ? 'Resume training' : 'Stop training';
+  $('l-loss').textContent = num(l.loss, 3); $('l-ms').textContent = num(s.infer_ms, 1);
+  $('l-eps').textContent = num(l.episodes); $('l-human').textContent = num(l.human_steps);
+  $('l-rows').textContent = num(l.rows); $('l-epstep').textContent = running ? s.step : '–';
+  $('episodes').innerHTML = (l.recent || []).slice().reverse().map(e => `<tr class="${e.discarded ? 'gone' : ''}">
+    <td>${e.id}</td><td>${e.start === 'human' ? 'you' : e.start || ''}</td><td>${e.steps}</td><td>${e.human_steps}</td><td>${e.rows}</td>
+    <td>${e.discarded ? 'discarded' : `<button onclick="post('/api/discard', {id: '${e.id}'})">Discard</button>`}</td></tr>`).join('');
+  if (s.pixel_keys.join() !== keys) {
+    keys = s.pixel_keys.join();
+    $('cams').innerHTML = s.pixel_keys.map(k => `<img data-key="${k}" alt="${k}">`).join('') ||
+      'Open a task: its two camera images (as the policy gets them) show here.';
+  }
+}
+setInterval(refresh, 500);
+setInterval(() => document.querySelectorAll('#cams img').forEach(i => { i.src = '/image/' + i.dataset.key + '.jpg?' + Date.now(); }), 500);
+$('open').onclick = () => post('/api/task', {name: $('tasks').value});
+$('create').onclick = () => post('/api/task', {name: $('name').value, text: $('text').value});
+$('n-human').onclick = () => post('/api/next', {start: 'human'});
+$('n-policy').onclick = () => post('/api/next', {start: 'policy'});
+$('start').onclick = () => post('/api/start');
+$('keep').onclick = () => post('/api/end', {keep: true});
+$('drop').onclick = () => post('/api/end', {keep: false});
+$('home').onclick = () => post('/api/home');
+$('train').onclick = () => post('/api/train', {on: training === false});
+$('save').onclick = () => post('/api/save');
+refresh();
+</script>
+</body>
+</html>
