@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The robot for safe_rl_symbolic's real environment (csafe/real_env.py): starts the cameras (no recorder), the bridge
 # (tools/robot_bridge/bridge.py: local socket 127.0.0.1:47930, obstacle page http://localhost:8790) and the teleop
-# listening for its actions. Ctrl-C ends everything. Close ./record.sh first (it holds the cameras and the robot).
+# listening for its actions (teleop.sh: started again after a robot error). Ctrl-C ends everything. Close ./record.sh
+# first (it holds the cameras and the robot).
 #   tools/robot_bridge/robot_bridge.sh                   # EdgeTAM on this PC
 #   tools/robot_bridge/robot_bridge.sh --tracker none    # no obstacle tracking (EdgeTAM not loaded)
 #   tools/robot_bridge/robot_bridge.sh --tracker merna   # EdgeTAM on another PC (an ssh host): tracker_server.py is
@@ -59,4 +60,5 @@ cleanup() {
 trap cleanup EXIT
 trap ':' INT
 echo "Bridge: 127.0.0.1:47930, obstacle page http://localhost:8790 (logs: log/bridge*_$STAMP.log). Keep the robot's stop button in reach."
-install/franka_teleop/lib/franka_teleop/gamepad_teleop --config "$TELEOP_CONFIG" --input policy --enable-motion
+# the teleop, started again after a robot error (teleop.sh): the bridge and the cameras stay up across it
+tools/robot_bridge/teleop.sh "$TELEOP_CONFIG"
