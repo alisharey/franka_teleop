@@ -1,109 +1,96 @@
 #!/usr/bin/env python3
-"""OpenVLA for the real Franka on a cluster GPU, answering the robot PC (vla/baku/deploy.py through
+"""OpenVLA-OFT for the real Franka on a cluster GPU, answering the robot PC (vla/baku/deploy.py through
 vla/openvla/policy.py), as live imitation's learner does: wire.py messages on one TCP connection, the shared token in
-OPENVLA_TOKEN. Started on a GPU node by vla/openvla/hpc.sh.
+OPENVLA_TOKEN. Started on a GPU node by vla/openvla/hpc.sh, from openvla-franka/deploy/ (next to oft_model.py).
 
-The model is one merged checkpoint of openvla-franka (train/merge_lora.py), run through the sim rollouts' own call:
-interp/roboticAttack-1 openvla_utils.get_vla (bf16, flash attention 2) and get_vla_action_with_entropy(center_crop=True,
-the model was trained with image augmentation), so the entropies and hidden states are the sim OpenVLA data's:
-    token_entropy  (7,)        entropy over the 256 action bins per action token (the sim CSVs' token_<i>_entropy)
-    token_prob     (7,)        the largest bin probability per action token (the sim CSVs' token_<i>_prob)
-    hidden         (7, 4096)   the last layer's state at each action token (the sim PKLs' hidden_states per step)
+The model is one merged checkpoint of the two-camera OFT run (openvla-franka train/merge_lora_oft.py), called through
+openvla-franka's deploy/oft_model.py: both cameras -> a chunk of 8 actions in one forward pass (discrete tokens decoded in
+parallel), with per action token: the entropy over the 256 action bins and the largest bin probability (the sim CSVs'
+token_<i>_entropy / token_<i>_prob), the entropy over the whole vocabulary, and the last layer's state (4096).
 Requests:
-    info                                   -> model folder, unnorm key, the training task texts, image size
-    begin {rollout}                        a robot episode starts (deploy.py's run id): its steps are kept here
-    act  {task, step}, jpeg (uint8 bytes)  -> action (7: dxyz m, xyz Euler rad, gripper 1 open / 0 closed),
-                                              token_entropy, token_prob, entropy_vocab (7, over the whole vocabulary),
-                                              'ms' (model time); the hidden states stay here
-    end  {rollout}                         -> writes the episode's steps to <rollouts>/<rollout>/openvla.npz (hidden
-                                              (T, 7, 4096) float32, token_entropy, token_prob, entropy_vocab, action,
-                                              step) + openvla.json (model, steps); 'path', 'steps'
-The hidden states never leave the cluster: vla/baku/upload_rollouts.sh (POLICY=openvla) copies the robot PC's
-rollout.json + rollout.npz next to openvla.npz and builds the failure-detection files here.
-The image: cam_2's whole frame squashed to 224 x 224 (BAKU's 'resize'), JPEG q95, as convert/build_rlds.py stored it.
+    info                                      -> model folder, the training task texts, image size, chunk length
+    begin {rollout, execute}                  a robot episode starts (deploy.py's run id); the robot executes the first
+                                              `execute` actions of each chunk, so their hidden states are kept here
+    act {task, step}, image, wrist            the step's cam_2 and cam_1 JPEGs -> actions (8, 7: dxyz m, xyz Euler rad,
+                                              gripper 1 open / 0 closed), token_entropy, token_prob, entropy_vocab
+                                              (8, 7), 'ms' (model time); the hidden states stay here
+    end {rollout}                             -> writes the episode's queries to <rollouts>/<rollout>/openvla_oft.npz:
+                                              step (Q: the episode step of each query), hidden (Q, execute, 7, 4096)
+                                              float32, actions / token_entropy / token_prob / entropy_vocab (Q, 8, 7);
+                                              + openvla_oft.json (model, execute, queries); 'path', 'queries'
+The hidden states never leave the cluster: vla/baku/upload_rollouts.sh (POLICY=openvla_oft) copies the robot PC's run
+next to openvla_oft.npz and builds the failure-detection files here (a step's record = its chunk row).
+Images: each camera's whole frame squashed to 224 x 224 (BAKU's 'resize'), JPEG q95, as convert/build_rlds_2cam.py
+stored them (cam_2 = image, cam_1 = wrist_image).
 
-    OPENVLA_TOKEN=<secret> python server.py --ckpt <run>/merged/step_030000 [--port 47950]
+    OPENVLA_TOKEN=<secret> python server.py --ckpt runs/oft-discrete-2cam-chunk8/merged/step_050000 [--port 47950]
 """
+from oft_model import OFTPolicy  # noqa: I001  (first: it loads OFT's fork of transformers)
+
 import argparse
 import hmac
 import json
 import os
 import socket
-import sys
-import time
 import traceback
-
 from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
 
 import wire
 
-KEY = 'franka_6task_newmw_224'   # the unnorm key of the fine-tune
 TASKS = ['stack the grey cube on top of the black one', 'pick up the black cube and place it in between the cups',
          'open the microwave', 'unstack the grey cube', 'turn on the stove', 'slide the red cup into the roll']
-SIZE = 224
+SIZE, CHUNK = 224, 8
+
+
+def rgb(jpeg):
+    return cv2.cvtColor(cv2.imdecode(np.asarray(jpeg, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
 
 
 class Server:
     def __init__(self, args):
-        sys.path.insert(0, args.sim)
-        from experiments.robot import openvla_utils as ou
-        self.ou, self.args, self.token = ou, args, os.environ['OPENVLA_TOKEN']
-        cfg = argparse.Namespace(pretrained_checkpoint=args.ckpt, load_in_8bit=False, load_in_4bit=False)
-        self.vla, self.processor = ou.get_vla(cfg), ou.get_processor(cfg)
-        if KEY not in self.vla.norm_stats:
-            raise ValueError('%s has no %s statistics: %s' % (args.ckpt, KEY, list(self.vla.norm_stats)))
-        self._act(np.zeros((SIZE, SIZE, 3), np.uint8), TASKS[0])   # warm-up
-        self.episode = None   # (rollout id, [steps]) while a robot episode runs
-
-    def _act(self, rgb, task):
-        action, _, entropy_vocab, extra = self.ou.get_vla_action_with_entropy(
-            self.vla, self.processor, 'openvla', {'full_image': rgb}, task, KEY, center_crop=True,
-            return_generated=True, output_hidden_states=True)
-        return {'action': np.asarray(action, np.float64).reshape(7),
-                'token_entropy': np.asarray(extra['token_entropy_bins'], np.float64).reshape(7),
-                'token_prob': np.asarray(extra['token_prob_max'], np.float64).reshape(7),
-                'entropy_vocab': np.asarray(entropy_vocab, np.float64).reshape(7),
-                'hidden': extra['hidden_states'].float().numpy().reshape(7, -1)}
+        self.args, self.token = args, os.environ['OPENVLA_TOKEN']
+        self.policy = OFTPolicy(args.ckpt)
+        self.policy.act(np.zeros((SIZE, SIZE, 3), np.uint8), np.zeros((SIZE, SIZE, 3), np.uint8), TASKS[0])  # warm-up
+        self.episode = None   # {'rollout', 'execute', 'queries': [...]} while a robot episode runs
 
     def op_info(self, header, arrays):
-        return {'model': self.args.ckpt, 'unnorm_key': KEY, 'tasks': TASKS, 'image_size': SIZE,
-                'dataset': '/l/users/ali.abouzeid/openvla-franka/data/%s/1.0.0' % KEY}
+        return {'model': self.args.ckpt, 'tasks': TASKS, 'image_size': SIZE, 'chunk': CHUNK}
 
     def op_begin(self, header, arrays):
-        self.episode = (header['rollout'], [])
+        self.episode = {'rollout': header['rollout'], 'execute': int(header['execute']), 'queries': []}
         return {}
 
     def op_act(self, header, arrays):
         if header['task'] not in TASKS:
             raise ValueError('unknown task %r' % header['task'])
-        bgr = cv2.imdecode(np.asarray(arrays['jpeg'], np.uint8), cv2.IMREAD_COLOR)
-        start = time.perf_counter()
-        out = self._act(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), header['task'])
-        torch.cuda.synchronize()
+        out = self.policy.act(rgb(arrays['image']), rgb(arrays['wrist']), header['task'])
         if self.episode is not None and header.get('step') is not None:   # (a preview keeps nothing)
-            self.episode[1].append(dict(out, step=int(header['step'])))
-        return {'ms': round(1000 * (time.perf_counter() - start), 1)}, {k: v for k, v in out.items() if k != 'hidden'}
+            e = self.episode
+            e['queries'].append(dict({k: out[k] for k in ('actions', 'token_entropy', 'token_prob', 'entropy_vocab')},
+                                     step=int(header['step']), hidden=out['hidden'][:e['execute']]))
+        return {'ms': out['ms']}, {k: out[k] for k in ('actions', 'token_entropy', 'token_prob', 'entropy_vocab')}
 
     def op_end(self, header, arrays):
-        if self.episode is None or self.episode[0] != header['rollout']:
+        e = self.episode
+        if e is None or e['rollout'] != header['rollout']:
             raise ValueError('no running episode %r' % header['rollout'])
-        rollout, steps = self.episode
         self.episode = None
-        folder = Path(self.args.rollouts) / rollout
+        folder = Path(self.args.rollouts) / e['rollout']
         folder.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(folder / 'openvla.npz', **{k: np.stack([s[k] for s in steps]) for k in steps[0]} if steps
-                            else {'step': np.zeros(0, int)})
-        (folder / 'openvla.json').write_text(json.dumps({'model': self.args.ckpt, 'unnorm_key': KEY, 'steps': len(steps),
-                                                         'center_crop': True}, indent=1))
-        return {'path': str(folder / 'openvla.npz'), 'steps': len(steps)}
+        queries = e['queries']
+        np.savez_compressed(folder / 'openvla_oft.npz', **{k: np.stack([q[k] for q in queries]) for k in queries[0]}
+                            if queries else {'step': np.zeros(0, int)})
+        (folder / 'openvla_oft.json').write_text(json.dumps(
+            {'model': self.args.ckpt, 'execute': e['execute'], 'queries': len(queries), 'chunk': CHUNK,
+             'decoding': 'parallel (one forward pass per chunk)', 'center_crop': True}, indent=1))
+        return {'path': str(folder / 'openvla_oft.npz'), 'queries': len(queries)}
 
     def serve(self):
         server = socket.create_server((self.args.host, self.args.port))
-        print('openvla on port %d (%s)' % (self.args.port, self.args.ckpt), flush=True)
+        print('openvla-oft on port %d (%s)' % (self.args.port, self.args.ckpt), flush=True)
         while True:
             conn, peer = server.accept()
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -130,13 +117,11 @@ class Server:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--ckpt', required=True, help='a merged model folder (openvla-franka train/merge_lora.py)')
-    parser.add_argument('--sim', default='/l/users/ali.abouzeid/interp/roboticAttack-1',
-                        help='the sim rollouts\' repository (experiments/robot/openvla_utils.py)')
+    parser.add_argument('--ckpt', required=True, help='a merged OFT model folder (train/merge_lora_oft.py)')
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=47950)
     parser.add_argument('--rollouts', default='/l/users/ali.abouzeid/openvla-franka/deploy/rollouts',
-                        help='per robot episode: openvla.npz (hidden states, entropies), and the uploaded rollout files')
+                        help='per robot episode: openvla_oft.npz (hidden states, entropies) and the uploaded run')
     Server(parser.parse_args()).serve()
 
 

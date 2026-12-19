@@ -217,7 +217,7 @@ def checkpoint_step(path):
     return int(float(match.group(1)) * 1000) if match else 0
 
 
-OPENVLA = 'openvla'   # the checkpoint entry of the OpenVLA server (vla/openvla): loaded by connecting to it
+OPENVLA = 'openvla_oft'   # the checkpoint entry of the OpenVLA-OFT server (vla/openvla): loaded by connecting to it
 
 
 def checkpoint_label(path):
@@ -260,7 +260,7 @@ class Server:
         found = sorted(Path(self.args.runs).glob('*/snapshot/*.pt'),
                        key=lambda p: (p.parents[1].name, checkpoint_step(p)))
         return [{'path': str(p), 'label': checkpoint_label(p)[0]} for p in found] + [
-            {'path': OPENVLA, 'label': 'OpenVLA on the cluster (%s; vla/openvla/hpc.sh start)' % self.args.openvla}]
+            {'path': OPENVLA, 'label': 'OpenVLA-OFT on the cluster (%s; vla/openvla/hpc.sh start)' % self.args.oft}]
 
     def robot_status(self):
         robot = self.ros.robot()
@@ -366,20 +366,23 @@ class Server:
 
     def _load_openvla(self):
         sys.path.insert(0, str(HERE.parent / 'openvla'))
-        from policy import OpenVLAPolicy
+        from policy import OpenVLAOFTPolicy
         self.policy = None
         self.loaded = None
-        host, port = self.args.openvla.rsplit(':', 1)
-        policy = OpenVLAPolicy(host, int(port), Path(self.args.openvla_token).read_text().strip(),
-                               self.args.openvla_rate_hz, self.args.max_steps)
-        policy.act(policy.preprocess({'pixels': np.zeros((480, 640, 3), np.uint8)}), preprocessed=True)  # warm-up
+        host, port = self.args.oft.rsplit(':', 1)
+        policy = OpenVLAOFTPolicy(host, int(port), Path(self.args.oft_token).read_text().strip(),
+                                  self.args.oft_rate_hz, self.args.max_steps, self.args.oft_execute)
+        policy.act(policy.preprocess({k: np.zeros((480, 640, 3), np.uint8) for k in policy.pixel_keys}),
+                   preprocessed=True)  # warm-up
         policy.reset()
         self.policy = policy
         step = Path(policy.model).name                       # step_030000
-        short = 'openvla_%dk' % (int(step.split('_')[-1]) // 1000) if step.split('_')[-1].isdigit() else 'openvla'
-        self.loaded = {'path': OPENVLA, 'label': 'OpenVLA %s' % step, 'short': short, 'task': policy.task_text,
+        short = 'oft_%dk' % (int(step.split('_')[-1]) // 1000) if step.split('_')[-1].isdigit() else 'oft'
+        self.loaded = {'path': OPENVLA, 'label': 'OpenVLA-OFT %s, %d of 8 per query' % (step, policy.execute),
+                       'short': short, 'task': policy.task_text, 'execute': policy.execute,
                        'model': policy.model}
-        self._set('idle', 'Loaded OpenVLA %s (cluster, %s).' % (step, self.args.openvla))
+        self._set('idle', 'Loaded OpenVLA-OFT %s (cluster, %s): %d of each 8-action chunk run before the next query.' % (
+            step, self.args.oft, policy.execute))
 
     def set_task(self, index):
         with self.lock:
@@ -528,7 +531,7 @@ class Server:
                     self.loaded['short'], stamp))
             self._set('running', 'Running %s (Stop to end) ...' % self.loaded['label'])
         period = 1.0 / policy.rate_hz
-        remote = getattr(policy, 'remote', False)   # OpenVLA: the server keeps the per-step hidden states
+        remote = getattr(policy, 'remote', False)   # OpenVLA-OFT: the server keeps the per-step hidden states
         if execute and remote:
             policy.begin(log['id'])
         start = time.monotonic()
@@ -618,6 +621,8 @@ class Server:
             log['images'].append(np.stack([policy_input[k] for k in policy.pixel_keys]))
             log['compute_ms'].append(compute_ms)
             log['perturbation'].append(perturbation)
+            for key, value in last.get('extra', {}).items():   # (OpenVLA-OFT: the step's query and chunk row)
+                log.setdefault(key, []).append(value)
             log['camera_age_s'].append([ages[c] if ages[c] is not None else math.nan for c in ('cam_1', 'cam_2')])
             if policy.step_index >= self.args.max_steps:
                 if not execute:
@@ -643,7 +648,7 @@ class Server:
                 log['policy_log'] = policy.end(log['id'])
             except Exception as error:
                 log['policy_log'] = None
-                end_error = 'OpenVLA server: the hidden states of %s were not written: %s' % (log['id'], error)
+                end_error = 'OpenVLA-OFT server: the hidden states of %s were not written: %s' % (log['id'], error)
         if self.record_episode:
             try:
                 self.recorder.stop()
@@ -666,7 +671,7 @@ class Server:
                   if k not in ('id', 'checkpoint', 'executed', 'late_ticks', 'policy_log') and len(v)}
         if arrays:
             np.savez_compressed(folder / 'rollout.npz', **arrays)
-        info = {'checkpoint': log['checkpoint'], 'policy': 'openvla' if log['checkpoint']['path'] == OPENVLA else 'baku',
+        info = {'checkpoint': log['checkpoint'], 'policy': OPENVLA if log['checkpoint']['path'] == OPENVLA else 'baku',
                 'task_index': self.policy.task_index, 'task': self.policy.task_text,
                 'rate_hz': self.policy.rate_hz, 'steps': steps, 'late_ticks': log['late_ticks'], 'ended': reason,
                 'outcome': None, 'recorder_episode': self.record_episode,
@@ -674,7 +679,7 @@ class Server:
                 'robot_id': self.args.robot_id, 'camera_calibration_version': self.args.camera_calibration,
                 'demo_dataset': {'path': self.policy.info['dataset']['path'],
                                  'episodes': self.policy.info['dataset']['episode_ids']},
-                'policy_log': log.get('policy_log'),           # OpenVLA: its hidden states on the cluster (openvla.npz)
+                'policy_log': log.get('policy_log'),           # OpenVLA-OFT: its hidden states on the cluster
                 'perturbations': list(self.perturbations),   # the operator's presses (also per step: 'perturbation')
                 'arrays': {k: list(np.shape(v)) for k, v in arrays.items()}}
         (folder / 'rollout.json').write_text(json.dumps(info, indent=1))
@@ -823,11 +828,13 @@ def main():
                         help="the recorder's data_dir (config/recording.yaml): each run's recording is moved from "
                              "there into <out>/<run>/recording")
     parser.add_argument('--device', default='cuda')
-    parser.add_argument('--openvla', default='127.0.0.1:47950', metavar='HOST:PORT',
-                        help='the OpenVLA server (vla/openvla/hpc.sh start: on the cluster, tunnelled here)')
-    parser.add_argument('--openvla-rate-hz', type=float, default=4.0,
-                        help="OpenVLA's control rate: one query per step (about 0.24 s of model time on the cluster)")
-    parser.add_argument('--openvla-token', default=str(HERE / 'runs' / 'live_token'), help='the shared secret')
+    parser.add_argument('--oft', default='127.0.0.1:47950', metavar='HOST:PORT',
+                        help='the OpenVLA-OFT server (vla/openvla/hpc.sh start: on the cluster, tunnelled here)')
+    parser.add_argument('--oft-rate-hz', type=float, default=10.0, help="OpenVLA-OFT's control rate (its data's, 10 Hz)")
+    parser.add_argument('--oft-execute', type=int, default=int(os.environ.get('OFT_EXECUTE', 4)),
+                        help='actions run from each 8-action chunk before the next query (env OFT_EXECUTE; '
+                             'a query takes about 0.1 s)')
+    parser.add_argument('--oft-token', default=str(HERE / 'runs' / 'live_token'), help='the shared secret')
     args = parser.parse_args()
     for name in ('out', 'recordings_dir'):  # relative paths are relative to the repository
         value = Path(getattr(args, name)).expanduser()

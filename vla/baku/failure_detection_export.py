@@ -15,13 +15,14 @@ discarded runs are skipped):
                                          code distributions, action chunks, timing
 T: stable per task text (tasks.json, kept with the uploaded data). E: the run's start time as
 YYMMDDHHMMSS, so the same run always gets the same file names.
-OpenVLA runs (--policy openvla; vla/openvla): the CSV's token columns are the sim OpenVLA rollouts' (entropy over the
-256 action bins and the largest bin probability per action token, 7 native), hidden_states (T, 7, 4096) = the last
-layer at each action token, read from the run's openvla.npz that the OpenVLA server wrote on the cluster: this runs
-there (upload_rollouts.sh POLICY=openvla copies rollout.json + rollout.npz next to it); the .npz has no code
-distributions.
+OpenVLA-OFT runs (--policy openvla_oft; vla/openvla): a step runs one row of an 8-action chunk; the CSV's token columns
+are that row's (entropy over the 256 action bins and the largest bin probability per action token, 7 native: the sim
+OpenVLA CSV fields), hidden_states (T, 7, 4096) = the last layer at that row's action tokens, read from the run's
+openvla_oft.npz that the server wrote on the cluster (the step's query and row: rollout.npz chunk_query / chunk_row). So
+this runs there (upload_rollouts.sh POLICY=openvla_oft copies the run next to it); the .npz has no code distributions.
+Unlike the sim OpenVLA data, a chunk's tokens are decoded in parallel (one forward pass), not one after another.
 
-    python3 failure_detection_export.py --out DIR [--rollouts data/rollouts] [--tasks tasks.json] [--policy openvla]
+    python3 failure_detection_export.py --out DIR [--rollouts data/rollouts] [--tasks tasks.json] [--policy openvla_oft]
 """
 import argparse
 import json
@@ -68,11 +69,14 @@ def export_run(folder, out, tasks, suite, defaults, policy='baku'):
             f.write(','.join('%.9g' % v for v in row) + '\n')
     import torch
     with open(str(stem) + '.pkl', 'wb') as f:
-        if policy == 'openvla':   # (T, 7, 4096), kept by the server on the cluster
-            server = np.load(folder / 'openvla.npz')
-            if not np.array_equal(server['step'], np.arange(len(raw))):
-                raise ValueError('%s: openvla.npz has steps %s, the run %d' % (folder.name, server['step'][:5], len(raw)))
-            hidden = torch.tensor(server['hidden'], dtype=torch.float32)
+        if policy == 'openvla_oft':   # the step's chunk row: (T, 7, 4096), kept by the server on the cluster
+            server = np.load(folder / 'openvla_oft.npz')
+            query, row = log['chunk_query'], log['chunk_row']
+            first = np.flatnonzero(np.r_[True, np.diff(query) != 0])     # the step each query was made at
+            if len(server['step']) != query[-1] + 1 or not np.array_equal(server['step'], first):
+                raise ValueError('%s: openvla_oft.npz has queries at steps %s, the run at %s' % (
+                    folder.name, server['step'][:5], first[:5]))
+            hidden = torch.tensor(server['hidden'][query, row], dtype=torch.float32)
         else:                     # BAKU (T, 256) -> (T, 1, 256)
             hidden = torch.tensor(log['feature'], dtype=torch.float32).unsqueeze(1)
         pickle.dump({'hidden_states': hidden,
@@ -100,6 +104,7 @@ def export_run(folder, out, tasks, suite, defaults, policy='baku'):
                                  clip.get('position_m'), clip.get('rotation_rad')),
             'executed_action': 'the CSV holds the policy actions; the .npz sent_action holds what was sent after '
                                'the clip (clipped_steps counts the steps it changed)',
+            'chunk_execute': info['checkpoint'].get('execute'),   # OpenVLA-OFT: actions run per 8-action chunk
             'steps': int(info['steps']), 'duration_s': float(log['t'][-1]), 'ended': info.get('ended'),
             'late_ticks': info.get('late_ticks'), 'clipped_steps': clipped,
             'rollout_id': folder.name,
@@ -114,7 +119,7 @@ def main():
     parser.add_argument('--rollouts', type=Path, default=Path(__file__).resolve().parents[2] / 'data' / 'rollouts')
     parser.add_argument('--tasks', type=Path, help='existing tasks.json (task text -> id) to extend')
     parser.add_argument('--suite', default='real_franka_v1')
-    parser.add_argument('--policy', default='baku', choices=('baku', 'openvla'), help='export only this policy\'s runs')
+    parser.add_argument('--policy', default='baku', choices=('baku', 'openvla_oft'), help='export only this policy\'s runs')
     parser.add_argument('--robot-id', default='franka_fr3')
     parser.add_argument('--camera-calibration', default='unversioned', help='for runs saved before it was recorded')
     args = parser.parse_args()
