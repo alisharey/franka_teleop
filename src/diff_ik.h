@@ -36,6 +36,8 @@ struct Params {
   // Null-space posture pull toward `posture` (rad/s per rad).
   Vec7 posture{0.0, -0.785398, 0.0, -2.356194, 0.0, 1.570796, 0.785398};  // Franka ready pose
   double posture_gain{0.4};
+  // Per-joint factor on posture_gain (1 = every joint pulled alike; 0 = that joint not pulled).
+  Vec7 posture_weight{1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
   // Push away from position limits inside this zone (rad), up to limit_gain rad/s at the limit.
   Vec7 q_lower{};
   Vec7 q_upper{};
@@ -169,7 +171,7 @@ inline Vec6 multiply(const Jacobian& jacobian, const Vec7& dq) {
 inline Vec7 nullspace_velocity(const Vec7& q, const Params& params) {
   Vec7 z{};
   for (size_t joint = 0; joint < 7; ++joint) {
-    double value = params.posture_gain * (params.posture[joint] - q[joint]);
+    double value = params.posture_gain * params.posture_weight[joint] * (params.posture[joint] - q[joint]);
     const double to_upper = params.q_upper[joint] - q[joint];
     const double to_lower = q[joint] - params.q_lower[joint];
     if (to_upper < params.limit_zone) {
