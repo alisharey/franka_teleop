@@ -29,6 +29,14 @@ HTTP API (127.0.0.1:<port>, JSON):
     POST /api/policy/stop
     POST /api/policy/label   {"outcome": "success"|"failure"|"intervention"|"discard"}
     POST /api/policy/task    {"index": n}
+    POST /api/policy/gripper {"open": bool}   idle: opens/closes the gripper; during an episode: forces the gripper
+                                              for GRIP_OVERRIDE_S, then the policy has it again (a perturbation)
+    POST /api/policy/nudge                    during an episode: a small push in a random horizontal direction
+                                              (NUDGE_STEPS steps of NUDGE_M added to the policy's move; a perturbation)
+    POST /api/policy/steer {"direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z", "on": bool}
+                                              during an episode: while on (re-sent by the page at least every
+                                              STEER_TIMEOUT_S), the arm moves STEER_M per step that way (base frame)
+                                              in place of the policy's position move (a perturbation)
 
 Per rollout: <out>/<id>/rollout.npz + rollout.json (actions sent and raw, the
 policy's input images, VQ-BeT entropies/probabilities, full code distributions,
@@ -69,6 +77,12 @@ sys.path.insert(0, str(HERE.parent / 'BAKU' / 'baku'))
 PACKET = struct.Struct('<4sIQQ7d')  # src/policy_input.h
 HOME_TOLERANCE_RAD = 0.01
 HOME_TIMEOUT_S = 40.0
+GRIP_OVERRIDE_S = 2.0      # a gripper press during an episode holds that gripper state this long (it fully opens/closes)
+NUDGE_M, NUDGE_STEPS = 0.01, 5   # a nudge: 1 cm per 100 ms step for 0.5 s (5 cm) in a random horizontal direction
+STEER_M, STEER_TIMEOUT_S = 0.015, 0.5   # steering: 1.5 cm per 100 ms step (15 cm/s); ends without a refresh this long
+STEER_DIRECTIONS = {'+x': (1, 0, 0), '-x': (-1, 0, 0), '+y': (0, 1, 0), '-y': (0, -1, 0), '+z': (0, 0, 1), '-z': (0, 0, -1)}
+PERTURB_GRIP_OPEN, PERTURB_GRIP_CLOSE, PERTURB_NUDGE, PERTURB_STEER = 1, 2, 4, 8   # bits of the per-step 'perturbation'
+
 STATE_SAMPLE_S = 0.01      # /teleop/state (1 kHz) decoded at most every 10 ms (status)
 
 
@@ -228,6 +242,10 @@ class Server:
         self.last_run = None  # the last episode: saved at once; its label can be set or changed later
         self.stop_requested = False
         self.want_record = False
+        self.grip_override = None   # (gripper 1 open / 0 closed, until monotonic time) while a gripper press holds
+        self.nudging = None           # (unit direction (3,), steps left) while a nudge runs
+        self.steering = None          # (direction name, until monotonic time) while a steer button is held
+        self.perturbations = []     # this episode's presses: {'step', 't', 'kind'}
         self.home_joints = read_home_joints(args.teleop_config)
         self.link = Link(args.port)
         self.recorder = Recorder(args.record)
@@ -357,10 +375,15 @@ class Server:
         self._start_worker(self._home_then, None)
 
     def gripper(self, open_):
-        """Opens or closes the gripper while no episode runs; the arm holds still."""
+        """Opens or closes the gripper while no episode runs (the arm holds still); during an episode it forces the
+        gripper for GRIP_OVERRIDE_S over the policy's (logged as a perturbation)."""
         with self.lock:
             if self.args.no_motion:
                 raise RuntimeError('--no-motion: the gripper is disabled')
+            if self.state == 'running':
+                self.grip_override = (1.0 if open_ else 0.0, time.monotonic() + GRIP_OVERRIDE_S)
+                self._perturbed('gripper_open' if open_ else 'gripper_close')
+                return
             self._require('idle')
             action = np.zeros(7)
             action[6] = 1.0 if open_ else 0.0
@@ -368,6 +391,35 @@ class Server:
                 self.link.send(action, False, gripper=True)
                 time.sleep(0.02)
             self.message = 'Gripper %s.' % ('opening' if open_ else 'closing')
+
+    def nudge(self):
+        """A small push during an episode: NUDGE_STEPS steps of NUDGE_M added to the policy's move, one random
+        horizontal direction (logged as a perturbation)."""
+        with self.lock:
+            self._require('running')
+            angle = random.uniform(0, 2 * math.pi)
+            self.nudging = (np.array([math.cos(angle), math.sin(angle), 0.0]), NUDGE_STEPS)
+            self._perturbed('nudge')
+
+    def steer(self, direction, on):
+        """While on (the page re-sends it while the button is held): the arm moves that way in place of the policy's
+        position move; it ends with on=false or STEER_TIMEOUT_S without a refresh (logged as a perturbation)."""
+        with self.lock:
+            if not on:
+                self.steering = None
+                return
+            self._require('running')
+            if direction not in STEER_DIRECTIONS:
+                raise ValueError('direction must be one of %s' % ', '.join(STEER_DIRECTIONS))
+            if self.steering is None or self.steering[0] != direction:
+                self._perturbed('steer_' + direction)
+            self.steering = (direction, time.monotonic() + STEER_TIMEOUT_S)
+
+    def _perturbed(self, kind):
+        start = getattr(self, 'episode_start', None)
+        self.perturbations.append({'step': int(self.step), 'kind': kind,
+                                   't': None if start is None else round(time.monotonic() - start, 2)})
+        self.message = 'Perturbation: %s at step %d.' % (kind.replace('_', ' '), self.step)
 
     def _home(self):
         for _ in range(3):  # announce this sender's session first, so the request below counts
@@ -443,7 +495,9 @@ class Server:
         log = {'id': '%s_%s_task%d' % (stamp, self.loaded['short'], policy.task_index), 'checkpoint': self.loaded,
                't': [], 'action': [], 'raw_action': [], 'entropy_avg': [], 'token_entropy': [], 'token_prob': [],
                'code_probs': [], 'codes': [], 'action_chunk': [], 'feature': [], 'images': [], 'compute_ms': [],
-               'camera_age_s': [], 'executed': execute}
+               'camera_age_s': [], 'perturbation': [], 'executed': execute}
+        with self.lock:
+            self.grip_override, self.nudging, self.steering, self.perturbations = None, None, None, []
         self.record_episode = None
         if execute:
             if self.want_record:
@@ -452,6 +506,7 @@ class Server:
             self._set('running', 'Running %s (Stop to end) ...' % self.loaded['label'])
         period = 1.0 / policy.rate_hz
         start = time.monotonic()
+        self.episode_start = start
         next_tick = start
         late = 0
         reason = 'stopped'
@@ -488,6 +543,28 @@ class Server:
             if norm > self.args.max_position_m:
                 action[:3] *= self.args.max_position_m / norm
             action[3:6] = np.clip(action[3:6], -self.args.max_rotation_rad, self.args.max_rotation_rad)
+            perturbation = 0
+            with self.lock:  # the operator's perturbations (the panel's gripper, Nudge and steer buttons)
+                if self.grip_override is not None:
+                    if time.monotonic() < self.grip_override[1]:
+                        action[6] = self.grip_override[0]
+                        perturbation |= PERTURB_GRIP_OPEN if self.grip_override[0] else PERTURB_GRIP_CLOSE
+                    else:
+                        self.grip_override = None
+                if self.nudging is not None:
+                    action[:3] += NUDGE_M * self.nudging[0]
+                    perturbation |= PERTURB_NUDGE
+                    self.nudging = (self.nudging[0], self.nudging[1] - 1) if self.nudging[1] > 1 else None
+                if self.steering is not None:
+                    if time.monotonic() < self.steering[1]:
+                        action[:3] = STEER_M * np.array(STEER_DIRECTIONS[self.steering[0]], float)
+                        perturbation |= PERTURB_STEER
+                    else:
+                        self.steering = None
+                if perturbation & (PERTURB_NUDGE | PERTURB_STEER):
+                    norm = np.linalg.norm(action[:3])
+                    if norm > self.args.max_position_m:
+                        action[:3] *= self.args.max_position_m / norm
             if execute:
                 self.link.send(action, True)
             entropy, prob = policy.token_columns()
@@ -513,6 +590,7 @@ class Server:
             log['feature'].append(last.get('feature', np.full(256, np.nan, np.float32)))
             log['images'].append(np.stack([policy_input[k] for k in policy.pixel_keys]))
             log['compute_ms'].append(compute_ms)
+            log['perturbation'].append(perturbation)
             log['camera_age_s'].append([ages[c] if ages[c] is not None else math.nan for c in ('cam_1', 'cam_2')])
             if policy.step_index >= self.args.max_steps:
                 if not execute:
@@ -561,6 +639,7 @@ class Server:
                 'robot_id': self.args.robot_id, 'camera_calibration_version': self.args.camera_calibration,
                 'demo_dataset': {'path': self.policy.info['dataset']['path'],
                                  'episodes': self.policy.info['dataset']['episode_ids']},
+                'perturbations': list(self.perturbations),   # the operator's presses (also per step: 'perturbation')
                 'arrays': {k: list(np.shape(v)) for k, v in arrays.items()}}
         (folder / 'rollout.json').write_text(json.dumps(info, indent=1))
         return {'id': log['id'], 'folder': folder, 'info': info, 'log': log, 'steps': steps, 'reason': reason,
@@ -664,6 +743,10 @@ def make_http(server, port):
                     server.home()
                 elif route == '/api/policy/gripper':
                     server.gripper(bool(body.get('open', True)))
+                elif route == '/api/policy/steer':
+                    server.steer(body.get('direction'), bool(body.get('on')))
+                elif route == '/api/policy/nudge':
+                    server.nudge()
                 elif route == '/api/policy/preview':
                     server.preview(bool(body.get('on', True)))
                 elif route == '/api/policy/start':

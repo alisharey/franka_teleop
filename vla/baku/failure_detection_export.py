@@ -66,12 +66,17 @@ def export_run(folder, out, tasks, suite, defaults):
         pickle.dump({'hidden_states': torch.tensor(log['feature'], dtype=torch.float32).unsqueeze(1),
                      'task_suite_name': suite, 'task_id': task_id, 'task_description': task_text,
                      'episode_idx': episode, 'episode_success': 1 if success else 0}, f)
-    clipped = int(np.sum(np.any(np.abs(sent - raw) > 1e-12, axis=1)))
+    # the operator's perturbations per step (deploy.py: bits 1 gripper forced open, 2 forced closed, 4 nudge, 8 steer;
+    # 0 none)
+    perturbation = log['perturbation'] if 'perturbation' in log.files else np.zeros(len(raw), np.int64)
+    clipped = int(np.sum(np.any(np.abs(sent - raw) > 1e-12, axis=1) & (perturbation == 0)))
     np.savez_compressed(str(stem) + '.npz', t=log['t'], raw_action=raw, sent_action=sent,
                         code_probs=log['code_probs'], codes=log['codes'], action_chunk=log['action_chunk'],
-                        compute_ms=log['compute_ms'], camera_age_s=log['camera_age_s'])
+                        compute_ms=log['compute_ms'], camera_age_s=log['camera_age_s'], perturbation=perturbation)
     clip = info.get('clip', {})
-    meta = {'policy': 'baku', 'suite': suite, 'kind': 'natural', 'task_id': task_id, 'episode_idx': episode,
+    perturbations = info.get('perturbations') or []   # the operator's presses: {'step', 't', 'kind'}
+    meta = {'policy': 'baku', 'suite': suite, 'kind': 'noise' if perturbations else 'natural', 'perturbations': perturbations,
+            'task_id': task_id, 'episode_idx': episode,
             'success': 1 if success else 0, 'intervention': info['outcome'] == 'intervention',
             'task_description': task_text, 'checkpoint': info['checkpoint']['path'],
             'demo_dataset_version': demo_dataset(info),

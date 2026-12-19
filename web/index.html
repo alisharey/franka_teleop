@@ -82,6 +82,8 @@
   .status { font-size: 12px; color: var(--muted); }
   .status.warn { color: var(--warn); }
   .empty { color: var(--muted); padding: 18px 8px; }
+  #stats-rollouts { margin: 4px 0 14px; } #stats-rollouts td, #stats-rollouts th { padding: 5px 8px; }
+  #stats-rollouts .s { color: var(--ok); } #stats-rollouts .f { color: var(--rec); }
   .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--text);
            color: var(--panel); padding: 9px 14px; border-radius: 8px; display: none; max-width: 90vw; }
   dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text);
@@ -145,12 +147,19 @@
     </div>
     <div class="prow">
       <button class="btn" id="p-homebtn">Go home</button>
-      <button class="btn" id="p-gripper" title="Opens or closes the gripper (not during an episode)">Gripper</button>
+      <button class="btn" id="p-gripper" title="Opens or closes the gripper. During an episode it overrides the policy's gripper for 2 s (logged as a perturbation)">Gripper</button>
+      <button class="btn" id="p-nudge" title="During an episode: a small push (5 cm over 0.5 s) in a random horizontal direction (logged as a perturbation)">Nudge</button>
       <button class="btn" id="p-preview" title="Runs the policy on the live cameras and shows its actions. Nothing is sent to the robot.">Preview (no motion)</button>
       <button class="btn primary" id="p-start">Run episode</button>
       <label class="check"><input type="checkbox" id="p-homefirst" checked> home first</label>
       <label class="check"><input type="checkbox" id="p-record" checked> record episode</label>
       <button class="btn stop" id="p-stop">Stop</button>
+    </div>
+    <div class="prow" id="p-steer" title="During an episode: hold a button and the arm moves that way (15 cm/s, robot base frame) instead of the policy's move; release to hand it back. Logged as a perturbation.">
+      <span class="status">Steer (hold):</span>
+      <button class="btn" data-dir="+x">away +x</button><button class="btn" data-dir="-x">toward −x</button>
+      <button class="btn" data-dir="+y">robot's left +y</button><button class="btn" data-dir="-y">robot's right −y</button>
+      <button class="btn" data-dir="+z">up +z</button><button class="btn" data-dir="-z">down −z</button>
     </div>
     <div class="labelbar" id="p-labelbar" hidden>
       <span><b>Last episode</b> <span class="status" id="p-lastrun"></span></span>
@@ -185,6 +194,7 @@
       </tr></thead>
       <tbody id="episodes"></tbody>
     </table>
+    <div id="stats-rollouts" hidden></div>
     <table id="list-rollouts" hidden>
       <thead><tr>
         <th>Run</th><th class="hide-sm">Task</th><th>Length</th><th class="hide-sm">Size</th>
@@ -303,14 +313,28 @@ function showTab(name) {
     $('tab-' + t).classList.toggle('on', t === name);
     $('list-' + t).hidden = t !== name;
   }
+  $('stats-rollouts').hidden = name !== 'rollouts';
   try { localStorage.setItem('tab', name); } catch (e) {}
 }
 try { if (localStorage.getItem('tab') === 'rollouts') showTab('rollouts'); } catch (e) {}
 const OUTCOMES = [['success', 's', 'Success'], ['failure', 'f', 'Fail'], ['intervention', 'i', 'Intervened'], ['discard', 'x', 'Discard']];
+// Per task: successes and failures (the labels Success and Fail).
+function rolloutStats() {
+  const tasks = {};
+  for (const r of rollouts) {
+    if (r.outcome !== 'success' && r.outcome !== 'failure') continue;
+    const t = tasks[r.task || '?'] = tasks[r.task || '?'] || { success: 0, failure: 0 };
+    t[r.outcome] += 1;
+  }
+  const rows = Object.entries(tasks).sort((a, b) => a[0].localeCompare(b[0]));
+  $('stats-rollouts').innerHTML = rows.length ? `<table><thead><tr><th>Task</th><th class="num">Success</th><th class="num">Fail</th></tr></thead>
+    <tbody>${rows.map(([task, c]) => `<tr><td>${esc(task)}</td><td class="num s">${c.success}</td><td class="num f">${c.failure}</td></tr>`).join('')}</tbody></table>` : '';
+}
 async function loadRollouts() {
   try { rollouts = (await api('/api/rollouts')).rollouts; } catch (e) { return; }
   const unlabelled = rollouts.filter((r) => !r.outcome).length;
   $('count-rollouts').textContent = rollouts.length ? `(${rollouts.length}${unlabelled ? ', ' + unlabelled + ' unlabelled' : ''})` : '';
+  rolloutStats();
   const body = $('rollouts');
   if (!rollouts.length) { body.innerHTML = '<tr><td colspan="6" class="empty">No policy runs yet (record.sh --deploy).</td></tr>'; return; }
   body.innerHTML = rollouts.map((r) => {
@@ -505,7 +529,9 @@ function renderPolicy(p) {
   const gripperOpen = r.connected && r.gripper_width > 0.07;
   $('p-gripper').textContent = !r.connected ? 'Gripper' : gripperOpen ? 'Close gripper' : 'Open gripper';
   $('p-gripper').dataset.open = gripperOpen ? '1' : '';
-  $('p-gripper').disabled = p.state !== 'idle' || p.no_motion || !r.connected;
+  $('p-gripper').disabled = !['idle', 'running'].includes(p.state) || p.no_motion || !r.connected;
+  $('p-nudge').disabled = p.state !== 'running';
+  for (const b of document.querySelectorAll('#p-steer button')) b.disabled = p.state !== 'running';
   $('p-preview').disabled = !p.loaded || !(p.state === 'idle' || p.state === 'preview');
   $('p-preview').textContent = p.state === 'preview' ? 'Stop preview' : 'Preview (no motion)';
   $('p-start').disabled = !p.loaded || p.state !== 'idle' || p.no_motion;
@@ -544,6 +570,19 @@ $('p-load').addEventListener('click', () => policyCmd('/api/policy/load', { chec
 $('p-task').addEventListener('change', () => policyCmd('/api/policy/task', { index: Number($('p-task').value) }));
 $('p-homebtn').addEventListener('click', () => policyCmd('/api/policy/home'));
 $('p-gripper').addEventListener('click', () => policyCmd('/api/policy/gripper', { open: !$('p-gripper').dataset.open }));
+$('p-nudge').addEventListener('click', () => policyCmd('/api/policy/nudge'));
+// Steer: held = the direction re-sent every 200 ms (the server ends it 0.5 s after the last); released = off.
+let steerTimer = null;
+const steerOff = () => { if (steerTimer) { clearInterval(steerTimer); steerTimer = null; papi('/api/policy/steer', { on: false }).catch(() => {}); } };
+for (const b of document.querySelectorAll('#p-steer button')) {
+  b.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); steerOff();
+    const send = () => papi('/api/policy/steer', { direction: b.dataset.dir, on: true }).catch((err) => { toast(err.message); steerOff(); });
+    send(); steerTimer = setInterval(send, 200);
+  });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, steerOff);
+}
+window.addEventListener('blur', steerOff);
 $('p-preview').addEventListener('click', () => policyCmd('/api/policy/preview', { on: !(policy && policy.state === 'preview') }));
 $('p-start').addEventListener('click', () => policyCmd('/api/policy/start', { home_first: $('p-homefirst').checked, record: $('p-record').checked }));
 $('p-stop').addEventListener('click', () => policyCmd('/api/policy/stop'));
