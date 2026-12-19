@@ -15,8 +15,13 @@ discarded runs are skipped):
                                          code distributions, action chunks, timing
 T: stable per task text (tasks.json, kept with the uploaded data). E: the run's start time as
 YYMMDDHHMMSS, so the same run always gets the same file names.
+OpenVLA runs (--policy openvla; vla/openvla): the CSV's token columns are the sim OpenVLA rollouts' (entropy over the
+256 action bins and the largest bin probability per action token, 7 native), hidden_states (T, 7, 4096) = the last
+layer at each action token, read from the run's openvla.npz that the OpenVLA server wrote on the cluster: this runs
+there (upload_rollouts.sh POLICY=openvla copies rollout.json + rollout.npz next to it); the .npz has no code
+distributions.
 
-    python3 failure_detection_export.py --out DIR [--rollouts data/rollouts] [--tasks tasks.json]
+    python3 failure_detection_export.py --out DIR [--rollouts data/rollouts] [--tasks tasks.json] [--policy openvla]
 """
 import argparse
 import json
@@ -41,9 +46,9 @@ def demo_dataset(info):
     return None
 
 
-def export_run(folder, out, tasks, suite, defaults):
+def export_run(folder, out, tasks, suite, defaults, policy='baku'):
     info = json.loads((folder / 'rollout.json').read_text())
-    if info.get('outcome') not in OUTCOMES or not info.get('steps'):
+    if info.get('outcome') not in OUTCOMES or not info.get('steps') or info.get('policy', 'baku') != policy:
         return None
     log = np.load(folder / 'rollout.npz')
     task_text = info['task']
@@ -63,7 +68,14 @@ def export_run(folder, out, tasks, suite, defaults):
             f.write(','.join('%.9g' % v for v in row) + '\n')
     import torch
     with open(str(stem) + '.pkl', 'wb') as f:
-        pickle.dump({'hidden_states': torch.tensor(log['feature'], dtype=torch.float32).unsqueeze(1),
+        if policy == 'openvla':   # (T, 7, 4096), kept by the server on the cluster
+            server = np.load(folder / 'openvla.npz')
+            if not np.array_equal(server['step'], np.arange(len(raw))):
+                raise ValueError('%s: openvla.npz has steps %s, the run %d' % (folder.name, server['step'][:5], len(raw)))
+            hidden = torch.tensor(server['hidden'], dtype=torch.float32)
+        else:                     # BAKU (T, 256) -> (T, 1, 256)
+            hidden = torch.tensor(log['feature'], dtype=torch.float32).unsqueeze(1)
+        pickle.dump({'hidden_states': hidden,
                      'task_suite_name': suite, 'task_id': task_id, 'task_description': task_text,
                      'episode_idx': episode, 'episode_success': 1 if success else 0}, f)
     # the operator's perturbations per step (deploy.py: bits 1 gripper forced open, 2 forced closed, 4 nudge, 8 steer;
@@ -75,10 +87,10 @@ def export_run(folder, out, tasks, suite, defaults):
                         compute_ms=log['compute_ms'], camera_age_s=log['camera_age_s'], perturbation=perturbation)
     clip = info.get('clip', {})
     perturbations = info.get('perturbations') or []   # the operator's presses: {'step', 't', 'kind'}
-    meta = {'policy': 'baku', 'suite': suite, 'kind': 'noise' if perturbations else 'natural', 'perturbations': perturbations,
+    meta = {'policy': policy, 'suite': suite, 'kind': 'noise' if perturbations else 'natural', 'perturbations': perturbations,
             'task_id': task_id, 'episode_idx': episode,
             'success': 1 if success else 0, 'intervention': info['outcome'] == 'intervention',
-            'task_description': task_text, 'checkpoint': info['checkpoint']['path'],
+            'task_description': task_text, 'checkpoint': info['checkpoint'].get('model') or info['checkpoint']['path'],
             'demo_dataset_version': demo_dataset(info),
             'robot_id': info.get('robot_id', defaults['robot_id']),
             'camera_calibration_version': info.get('camera_calibration_version', defaults['camera_calibration']),
@@ -102,6 +114,7 @@ def main():
     parser.add_argument('--rollouts', type=Path, default=Path(__file__).resolve().parents[2] / 'data' / 'rollouts')
     parser.add_argument('--tasks', type=Path, help='existing tasks.json (task text -> id) to extend')
     parser.add_argument('--suite', default='real_franka_v1')
+    parser.add_argument('--policy', default='baku', choices=('baku', 'openvla'), help='export only this policy\'s runs')
     parser.add_argument('--robot-id', default='franka_fr3')
     parser.add_argument('--camera-calibration', default='unversioned', help='for runs saved before it was recorded')
     args = parser.parse_args()
@@ -110,7 +123,7 @@ def main():
     defaults = {'robot_id': args.robot_id, 'camera_calibration': args.camera_calibration}
     counts = {}
     for folder in sorted(p.parent for p in args.rollouts.glob('*/rollout.json')):
-        stem = export_run(folder, args.out, tasks, args.suite, defaults)
+        stem = export_run(folder, args.out, tasks, args.suite, defaults, args.policy)
         if stem:
             outcome = 'success' if stem.name.endswith('succ1') else json.loads(
                 (stem.parent / (stem.name + '.meta.json')).read_text())['intervention'] and 'intervention' or 'failure'

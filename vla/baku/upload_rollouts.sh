@@ -4,21 +4,54 @@
 # relabelled since an earlier upload replace their old files there; nothing is kept locally.
 #   vla/baku/upload_rollouts.sh
 #   ROLLOUT_STORE=<cluster folder> vla/baku/upload_rollouts.sh    # another collection
+#   POLICY=openvla vla/baku/upload_rollouts.sh                     # the OpenVLA runs, into their own store
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 source "$HERE/cluster.env"
-STORE="${ROLLOUT_STORE:-$CLUSTER_ROLLOUTS}"
+POLICY="${POLICY:-baku}"
+[[ $POLICY == openvla ]] && DEFAULT_STORE=$CLUSTER_ROLLOUTS_OPENVLA || DEFAULT_STORE=$CLUSTER_ROLLOUTS
+STORE="${ROLLOUT_STORE:-$DEFAULT_STORE}"
 CALIBRATION="$(python3 -c "import json,os;print(os.path.basename(json.load(open('$ROOT/config/camera_calibration.json'))['session']))" 2> /dev/null || echo unversioned)"
 TMP="$(mktemp -d -t franka_rollout_upload.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
+
+if [[ $POLICY == openvla ]]; then
+  # OpenVLA: the hidden states are on the cluster (the server's <run>/openvla.npz): the labelled runs' folders go next
+  # to them (the full run, recording included) and the export runs there
+  RUNS=$CLUSTER_OPENVLA/deploy/rollouts
+  python3 - "$ROOT/data/rollouts" > "$TMP/runs.txt" <<'PY'
+import json, sys
+from pathlib import Path
+for f in sorted(Path(sys.argv[1]).glob('*/rollout.json')):
+    info = json.loads(f.read_text())
+    if info.get('policy') == 'openvla' and info.get('outcome') in ('success', 'failure', 'intervention'):
+        print(f.parent.name)
+PY
+  [[ -s $TMP/runs.txt ]] || { echo "no labelled OpenVLA runs in data/rollouts"; exit 0; }
+  rsync -a -r --files-from=<(sed 's#$#/#' "$TMP/runs.txt") "$ROOT/data/rollouts/" "$CLUSTER_HOST:$RUNS/"
+  rsync -a "$HERE/failure_detection_export.py" "$CLUSTER_HOST:$CLUSTER_OPENVLA/deploy/"
+  ssh "$CLUSTER_HOST" bash -s <<REMOTE
+set -euo pipefail
+source /apps/local/anaconda2023/etc/profile.d/conda.sh; conda activate /home/ali.abouzeid/.conda/envs/openvla-oft
+OUT=\$(mktemp -d); trap 'rm -rf \$OUT' EXIT
+mkdir -p "$STORE"; [[ -f "$STORE/tasks.json" ]] && cp "$STORE/tasks.json" \$OUT/tasks.json
+python $CLUSTER_OPENVLA/deploy/failure_detection_export.py --out \$OUT/export --rollouts $RUNS --tasks \$OUT/tasks.json \
+  --policy openvla --suite "$(basename "$STORE")" --camera-calibration "$CALIBRATION"
+cd \$OUT/export && for f in *.csv; do s=\${f%.csv}; o=\${s%--succ*}--succ\$((1 - \${s##*--succ})); rm -f "$STORE/\$o".{csv,pkl,meta.json,npz}; done
+cp -r \$OUT/export/. "$STORE/"
+echo "store: $CLUSTER_HOST:$STORE (\$(ls "$STORE" | grep -c '\.csv\$') rollouts)"
+REMOTE
+  echo "uploaded $(wc -l < "$TMP/runs.txt") labelled OpenVLA runs (full folders in $CLUSTER_HOST:$RUNS)"
+  exit 0
+fi
 
 ssh "$CLUSTER_HOST" mkdir -p "$STORE"
 # the store's task numbering; only a store without one starts a new one (a failed copy must not renumber)
 if ssh "$CLUSTER_HOST" test -f "$STORE/tasks.json"; then
   scp -q "$CLUSTER_HOST:$STORE/tasks.json" "$TMP/tasks.json"
 fi
-"$HERE/.venv/bin/python" "$HERE/failure_detection_export.py" --out "$TMP/export" --tasks "$TMP/tasks.json" \
+"$HERE/.venv/bin/python" "$HERE/failure_detection_export.py" --out "$TMP/export" --tasks "$TMP/tasks.json" --policy "$POLICY" \
   --suite "$(basename "$STORE")" --camera-calibration "$CALIBRATION"
 
 # a relabelled run has the other succ flag in its file names: remove that outdated copy
