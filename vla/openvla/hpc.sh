@@ -35,12 +35,12 @@ if [[ -z "\$(job)" ]]; then
 fi
 [[ -n "\$(job)" ]] || { echo "no GPU node after 10 min (squeue -n $ALLOC)" >&2; exit 1; }
 read -r JOB NODE <<< "\$(job)"
-if [[ $1 == start ]] && tmux has-session -t openvla 2> /dev/null; then echo "\$NODE running"; exit 0; fi
-if tmux has-session -t openvla 2> /dev/null; then
+if [[ $1 == start ]] && tmux has-session -t =openvla 2> /dev/null; then echo "\$NODE running"; exit 0; fi
+if tmux has-session -t =openvla 2> /dev/null; then
   srun --overlap --jobid=\$JOB -n1 pkill -TERM -f "[s]erver.py --ckpt" < /dev/null || true
-  for _ in \$(seq 1 30); do tmux has-session -t openvla 2> /dev/null || break; sleep 1; done
+  for _ in \$(seq 1 30); do tmux has-session -t =openvla 2> /dev/null || break; sleep 1; done
 fi
-tmux kill-session -t openvla 2> /dev/null || true
+tmux kill-session -t =openvla 2> /dev/null || true
 tmux new -d -s openvla "srun --overlap --jobid=\$JOB -n1 bash -c 'source /apps/local/anaconda2023/etc/profile.d/conda.sh; conda activate /home/ali.abouzeid/.conda/envs/openvla-oft; export PYTHONPATH=$CLUSTER_OPENVLA/openvla; cd $DEPLOY; OPENVLA_TOKEN=\\\$(cat $DEPLOY/.token) exec python -u server.py --ckpt $MODEL --port $PORT' > $DEPLOY/server.log 2>&1"
 for _ in \$(seq 1 300); do grep -q "openvla on port" $DEPLOY/server.log 2> /dev/null && break; sleep 1; done
 grep -q "openvla on port" $DEPLOY/server.log || { echo "the server did not start:" >&2; tail -20 $DEPLOY/server.log >&2; exit 1; }
@@ -59,7 +59,7 @@ REMOTE
     echo "OpenVLA on $NODE, here at 127.0.0.1:$PORT: load 'openvla' on the deploy page (./record.sh --deploy)" ;;
   log) ssh "$CLUSTER_HOST" tail -n "${2:-30}" "$DEPLOY/server.log" ;;
   stop)
-    ssh "$CLUSTER_HOST" "tmux kill-session -t openvla 2> /dev/null; scancel -u \$USER -n $ALLOC; tmux kill-session -t $ALLOC 2> /dev/null; true"
+    ssh "$CLUSTER_HOST" "tmux kill-session -t =openvla 2> /dev/null; scancel -u \$USER -n $ALLOC; tmux kill-session -t $ALLOC 2> /dev/null; true"
     ssh -S "$TUNNEL" -O exit "$CLUSTER_HOST" 2> /dev/null || true ;;
   *) sed -n '2,10p' "$0"; exit 2 ;;
 esac
