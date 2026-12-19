@@ -193,6 +193,11 @@ struct Config {
   // After a reflex: recover and keep running, holding still until the deadman (grip, RB, the
   // policy's 'enabled') is released and pressed again; gives up after 3 reflexes within 60 s.
   bool reflex_recovery{true};
+  // Per-joint factor on the IK's posture pull toward the ready pose (diff_ik.h posture_weight). Default since 2026-12-17:
+  // the base and the wrist free (0), the shoulder and the elbow held 5x (they keep the elbow up). With every joint pulled
+  // alike (1, 1, 1, 1, 1, 1, 1, the earlier behaviour) a strongly turned hand (the microwave) dropped the elbow. Recorded
+  // demos and deployment must use the same weights (each episode's meta.json keeps the teleop config and git commit).
+  std::array<double, 7> ik_posture_weights{0.0, 5.0, 5.0, 5.0, 0.0, 0.0, 0.0};
 };
 
 [[nodiscard]] std::unordered_map<std::string, std::string> read_key_values(const std::string& path) {
@@ -200,7 +205,7 @@ struct Config {
   if (!stream) {
     throw std::runtime_error("cannot open config '" + path + "'");
   }
-  const std::array<std::string, 45> allowed_keys{
+  const std::array<std::string, 46> allowed_keys{
       "robot_ip", "joystick_path", "controller_profile", "deadzone", "max_linear_speed_m_s",
       "max_angular_speed_rad_s", "max_linear_acceleration_m_s2", "max_linear_jerk_m_s3",
       "max_angular_acceleration_rad_s2", "max_angular_jerk_rad_s3", "initial_zero_hold_s",
@@ -211,7 +216,8 @@ struct Config {
       "input", "quest_connection", "quest_position_gain", "quest_rotation_gain", "quest_axis_reorder",
       "quest_position_scale", "quest_level_frame", "quest_timeout_ms", "home_joints", "quest_rotation_scale",
       "policy_host", "policy_port", "policy_timeout_ms", "contact_force_limit_N", "contact_backoff_m_s_per_N",
-      "collision_force_N", "collision_moment_Nm", "collision_joint_torque_Nm", "reflex_recovery"};
+      "collision_force_N", "collision_moment_Nm", "collision_joint_torque_Nm", "reflex_recovery",
+      "ik_posture_weights"};
   std::unordered_map<std::string, std::string> values;
   std::string line;
   size_t line_number = 0;
@@ -350,6 +356,12 @@ void validate_input(const Config& config) {
   if (const auto* value = optional("policy_host")) config.policy_host = *value;
   if (const auto* value = optional("policy_port")) config.policy_port = parse_nonnegative_integer("policy_port", *value);
   if (const auto* value = optional("policy_timeout_ms")) config.policy_timeout_ms = parse_nonnegative_integer("policy_timeout_ms", *value);
+  if (const auto* value = optional("ik_posture_weights")) {
+    config.ik_posture_weights = parse_array<7>("ik_posture_weights", *value);
+    for (const double weight : config.ik_posture_weights) {
+      if (weight < 0.0 || weight > 10.0) throw std::runtime_error("ik_posture_weights must each be in [0, 10]");
+    }
+  }
   if (const auto* value = optional("home_joints")) {
     config.home_joints = parse_array<7>("home_joints", *value);
     config.has_home = true;
@@ -1110,6 +1122,7 @@ constexpr double kHomeGain = 3.0;
   // Strict mode: fall back to the exact direction (slower) if the per-joint
   // saturation step would stray more than 5 % from the pushed direction.
   params.max_task_error = config.allow_detour ? 1e9 : 0.05;
+  params.posture_weight = config.ik_posture_weights;
   return params;
 }
 

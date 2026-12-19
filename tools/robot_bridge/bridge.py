@@ -465,6 +465,7 @@ class Bridge:
                     workspace=[numbers(c[k]) for k in ('workspace_x_m', 'workspace_y_m', 'workspace_z_m')],
                     home_joints=numbers(c['home_joints']) if 'home_joints' in c else None,
                     policy_timeout_ms=int(c.get('policy_timeout_ms', 300)), tracker=self.args.tracker,
+                    ik_posture_weights=numbers(c['ik_posture_weights']) if 'ik_posture_weights' in c else None,
                     cameras=dict(static=self.args.static, wrist=self.args.wrist))
 
     def images(self, size):
