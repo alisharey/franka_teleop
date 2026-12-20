@@ -54,6 +54,7 @@ import re
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -632,6 +633,8 @@ class Server:
             arrays['jpeg_data'] = np.concatenate([b for step in log['jpeg'] for b in step])
         if arrays:
             np.savez_compressed(folder / 'rollout.npz', **arrays)
+        if steps and ('images' in arrays or 'jpeg_data' in arrays):
+            threading.Thread(target=write_replay, args=(folder, arrays, self.policy.rate_hz), daemon=True).start()
         info = {'checkpoint': log['checkpoint'], 'policy': OPENVLA if log['checkpoint']['path'] == OPENVLA else 'baku',
                 'task_index': self.policy.task_index, 'task': self.policy.task_text,
                 'rate_hz': self.policy.rate_hz, 'steps': steps, 'late_ticks': log['late_ticks'], 'ended': reason,
@@ -661,6 +664,24 @@ class Server:
             run['info']['outcome'] = outcome
             update_info(run['folder'], outcome=outcome)
             self.message = 'Last episode %s: %s.' % (run['id'], outcome)
+
+
+def write_replay(folder, arrays, rate_hz):
+    """<folder>/replay.mp4: the frames the policy got, cameras side by side, at the policy rate (the Rollouts tab's
+    Replay). BAKU: the logged 128 px images; OpenVLA-OFT: the logged JPEGs."""
+    import cv2
+    if 'images' in arrays:
+        frames = [np.concatenate(list(step.transpose(0, 2, 3, 1)), axis=1) for step in arrays['images']]
+    else:
+        data, offsets = arrays['jpeg_data'], arrays['jpeg_offsets']
+        frames = [np.concatenate([cv2.cvtColor(cv2.imdecode(data[a:b], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+                                  for a, b in step], axis=1) for step in offsets]
+    height, width = frames[0].shape[:2]
+    command = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+               '-s', '%dx%d' % (width, height), '-r', str(rate_hz), '-i', '-', '-vf', 'scale=-2:384',
+               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+               str(folder / 'replay.mp4')]
+    subprocess.run(command, input=np.ascontiguousarray(np.stack(frames)).tobytes(), check=True)
 
 
 def update_info(folder, **fields):

@@ -61,7 +61,8 @@ class RolloutStore:
                 'id': path.name, 'task': info.get('task'), 'checkpoint': checkpoint.get('label'),
                 'steps': info.get('steps'), 'rate_hz': info.get('rate_hz'), 'ended': info.get('ended'),
                 'outcome': info.get('outcome'), 'duration_s': duration,
-                'has_replay': (recording / 'replay.mp4').is_file(),
+                'has_replay': (path / 'replay.mp4').is_file() or (recording / 'replay.mp4').is_file(),
+                'replay': 'replay.mp4' if (path / 'replay.mp4').is_file() else 'recording/replay.mp4',
                 'size_mb': round(folder_size(path) / 1e6, 1)})
         return rollouts
 

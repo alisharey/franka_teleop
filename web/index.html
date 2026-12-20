@@ -376,10 +376,10 @@ function playRollout(id) {
   const base = '/rollouts/' + encodeURIComponent(id) + '/';
   $('player-title').textContent = (r.checkpoint || '') + ' · ' + id.slice(0, 15);
   $('player-task').textContent = 'Task: ' + r.task + (r.outcome ? ' · ' + r.outcome : '');
-  $('player-files').innerHTML = ['rollout.json', 'recording/replay.mp4', 'recording/cam_1_color.mp4', 'recording/cam_2_color.mp4']
+  $('player-files').innerHTML = ['rollout.json', r.replay].concat(r.replay === 'replay.mp4' ? [] : ['recording/cam_1_color.mp4', 'recording/cam_2_color.mp4'])
     .map((f) => `<a href="${base}${f}" target="_blank">${esc(f)}</a>`).join('');
   const video = $('player-video');
-  video.src = base + 'recording/replay.mp4';
+  video.src = base + r.replay;
   $('player').showModal();
   video.play().catch(() => {});
 }
