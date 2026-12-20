@@ -10,13 +10,13 @@ token_<i>_entropy / token_<i>_prob), the entropy over the whole vocabulary, and 
 Requests:
     info                                      -> model folder, the training task texts, image size, chunk length
     begin {rollout, execute}                  a robot episode starts (deploy.py's run id); the robot executes the first
-                                              `execute` actions of each chunk, so their hidden states are kept here
+                                              `execute` actions of each chunk; all 8 rows are kept here
     act {task, step}, image, wrist            the step's cam_2 and cam_1 JPEGs -> actions (8, 7: dxyz m, xyz Euler rad,
                                               gripper 1 open / 0 closed), token_entropy, token_prob, entropy_vocab
                                               (8, 7), 'ms' (model time); the hidden states stay here
     end {rollout}                             -> writes the episode's queries to <rollouts>/<rollout>/openvla_oft.npz:
-                                              step (Q: the episode step of each query), hidden (Q, execute, 7, 4096)
-                                              float32, actions / token_entropy / token_prob / entropy_vocab (Q, 8, 7);
+                                              step (Q: the episode step of each query), hidden (Q, 8, 7, 4096)
+                                              float16, actions / token_entropy / token_prob / entropy_vocab (Q, 8, 7);
                                               + openvla_oft.json (model, execute, queries); 'path', 'queries'
 The hidden states never leave the cluster: vla/baku/upload_rollouts.sh (POLICY=openvla_oft) copies the robot PC's run
 next to openvla_oft.npz and builds the failure-detection files here (a step's record = its chunk row).
@@ -70,7 +70,7 @@ class Server:
         if self.episode is not None and header.get('step') is not None:   # (a preview keeps nothing)
             e = self.episode
             e['queries'].append(dict({k: out[k] for k in ('actions', 'token_entropy', 'token_prob', 'entropy_vocab')},
-                                     step=int(header['step']), hidden=out['hidden'][:e['execute']]))
+                                     step=int(header['step']), hidden=out['hidden'].astype(np.float16)))  # all 8 rows (bf16 model: no loss)
         return {'ms': out['ms']}, {k: out[k] for k in ('actions', 'token_entropy', 'token_prob', 'entropy_vocab')}
 
     def op_end(self, header, arrays):
