@@ -25,7 +25,7 @@ HTTP API (127.0.0.1:<port>, JSON):
     POST /api/policy/load    {"checkpoint": path}
     POST /api/policy/home
     POST /api/policy/preview {"on": true|false}
-    POST /api/policy/start   {"home_first": bool, "record": bool}
+    POST /api/policy/start   {"home_first": bool}
     POST /api/policy/stop
     POST /api/policy/label   {"outcome": "success"|"failure"|"intervention"|"discard"}
     POST /api/policy/task    {"index": n}
@@ -39,10 +39,9 @@ HTTP API (127.0.0.1:<port>, JSON):
                                               in place of the policy's position move (a perturbation)
 
 Per rollout: <out>/<id>/rollout.npz + rollout.json (actions sent and raw, the
-policy's input images, VQ-BeT entropies/probabilities, full code distributions,
-picked codes, predicted action chunk, action-token feature, timing), with
-"record" the recorder episode (cameras + robot bag), moved into <out>/<id>/recording
-once it is written. The label is written into rollout.json; vla/baku/upload_rollouts.sh converts the labelled runs into the
+policy's input images (OpenVLA-OFT: the JPEG bytes sent, jpeg_data + jpeg_offsets), VQ-BeT entropies/probabilities, full code distributions,
+picked codes, predicted action chunk, action-token feature, timing): only what the model used, no
+camera videos, depth or bag. The label is written into rollout.json; vla/baku/upload_rollouts.sh converts the labelled runs into the
 Failure_Detection format and uploads them to the HPC.
 """
 
@@ -52,7 +51,6 @@ import math
 import os
 import random
 import re
-import shutil
 import signal
 import socket
 import struct
@@ -60,7 +58,6 @@ import sys
 import threading
 import time
 import traceback
-import urllib.request
 from collections import deque
 from datetime import datetime
 from http import HTTPStatus
@@ -185,29 +182,6 @@ class Link:
         self.send(np.zeros(7), False)
 
 
-class Recorder:
-    """The recording web UI's API (franka_teleop_recorder/web.py)."""
-
-    def __init__(self, url):
-        self.url = url.rstrip('/') if url else None
-
-    def _post(self, path, body):
-        request = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
-                                         headers={'Content-Type': 'application/json'})
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return json.loads(response.read())
-
-    def start(self, task, name):
-        self._post('/api/settings', {'task': task, 'next_name': name})
-        reply = self._post('/api/record', {'action': 'start'})
-        if not reply.get('ok'):
-            raise RuntimeError('recorder: %s' % reply.get('error'))
-        return reply['id']
-
-    def stop(self):
-        return self._post('/api/record', {'action': 'stop'}).get('id')
-
-
 def checkpoint_step(path):
     """The training step of a snapshot named <step>.pt or <name>_<steps>k.pt (e.g. 40000.pt, unstack_80demos_12.4k.pt)."""
     stem = Path(path).stem
@@ -241,17 +215,14 @@ class Server:
         self.step = 0
         self.last = {}
         self.log = None
-        self.record_episode = None
         self.last_run = None  # the last episode: saved at once; its label can be set or changed later
         self.stop_requested = False
-        self.want_record = False
         self.grip_override = None   # (gripper 1 open / 0 closed, until monotonic time) while a gripper press holds
         self.nudging = None           # (unit direction (3,), steps left) while a nudge runs
         self.steering = None          # (direction name, until monotonic time) while a steer button is held
         self.perturbations = []     # this episode's presses: {'step', 't', 'kind'}
         self.home_joints = read_home_joints(args.teleop_config)
         self.link = Link(args.port)
-        self.recorder = Recorder(args.record)
         self.ros = RosIO(['cam_1', 'cam_2'])
         self.worker = None
 
@@ -308,8 +279,7 @@ class Server:
                 'last': last, 'cameras': self.camera_ages(), 'robot': self.robot_status(),
                 'home_saved': self.home_joints is not None, 'gpu_free_mb': gpu_free_mb(),
                 'last_run': None if self.last_run is None else {
-                    k: self.last_run[k] for k in ('id', 'steps', 'outcome', 'reason', 'record_episode')},
-                'recorder': bool(self.recorder.url),
+                    k: self.last_run[k] for k in ('id', 'steps', 'outcome', 'reason')},
             }
 
     def _set(self, state, message, error=None):
@@ -329,11 +299,6 @@ class Server:
                 traceback.print_exc()
                 if self.state in ('running', 'homing'):  # preview and loading never send anything
                     self.link.hold()
-                if self.state == 'running' and self.record_episode:
-                    try:
-                        self.recorder.stop()
-                    except OSError:
-                        pass
                 self._set('idle', 'Stopped after an error.', str(error))
         self.stop_requested = False
         self.worker = threading.Thread(target=run, daemon=True)
@@ -489,7 +454,7 @@ class Server:
             elif self.state == 'preview':
                 self.stop_requested = True
 
-    def start(self, home_first, record):
+    def start(self, home_first):
         with self.lock:
             if self.args.no_motion:
                 raise RuntimeError('--no-motion: running episodes is disabled (use preview)')
@@ -501,7 +466,6 @@ class Server:
                 raise RuntimeError('no recent %s' % missing)
             if self.ros.robot() is None:
                 raise RuntimeError('no /teleop/state: is the teleop running (record.sh --deploy)?')
-            self.want_record = bool(record and self.recorder.url)
             if home_first:
                 self._set('homing', 'Moving to the home pose, then starting ...')
                 self._start_worker(self._home_then, lambda: self._loop(True))
@@ -524,11 +488,7 @@ class Server:
                'camera_age_s': [], 'perturbation': [], 'executed': execute}
         with self.lock:
             self.grip_override, self.nudging, self.steering, self.perturbations = None, None, None, []
-        self.record_episode = None
         if execute:
-            if self.want_record:
-                self.record_episode = self.recorder.start(policy.task_text, 'policy_%s_%s' % (
-                    self.loaded['short'], stamp))
             self._set('running', 'Running %s (Stop to end) ...' % self.loaded['label'])
         period = 1.0 / policy.rate_hz
         remote = getattr(policy, 'remote', False)   # OpenVLA-OFT: the server keeps the per-step hidden states
@@ -618,7 +578,10 @@ class Server:
             log['action_chunk'].append(chunk if chunk is not None else np.full((policy.info['num_queries'], 7), np.nan))
             if not remote:
                 log['feature'].append(last.get('feature', np.full(256, np.nan, np.float32)))
-            log['images'].append(np.stack([policy_input[k] for k in policy.pixel_keys]))
+            if remote:   # OpenVLA-OFT: the JPEG bytes sent (every step; the query steps' are what the model saw)
+                log.setdefault('jpeg', []).append([policy_input[k] for k in policy.pixel_keys])
+            else:
+                log['images'].append(np.stack([policy_input[k] for k in policy.pixel_keys]))
             log['compute_ms'].append(compute_ms)
             log['perturbation'].append(perturbation)
             for key, value in last.get('extra', {}).items():   # (OpenVLA-OFT: the step's query and chunk row)
@@ -649,16 +612,9 @@ class Server:
             except Exception as error:
                 log['policy_log'] = None
                 end_error = 'OpenVLA-OFT server: the hidden states of %s were not written: %s' % (log['id'], error)
-        if self.record_episode:
-            try:
-                self.recorder.stop()
-            except OSError as error:
-                print('recorder stop failed: %s' % error, flush=True)
         run = self.save(log, reason)
         with self.lock:
             self.last_run = run
-        if run['record_episode']:
-            threading.Thread(target=self._collect_recording, args=(run,), daemon=True).start()
         self._set('idle', 'Episode ended (%s) after %d steps; saved %s. Label it below (needed for the failure-detection data).' % (
             reason, run['steps'], run['id']), end_error)
 
@@ -668,13 +624,18 @@ class Server:
         folder = Path(self.args.out) / log['id']
         folder.mkdir(parents=True, exist_ok=True)
         arrays = {k: np.array(v) for k, v in log.items()
-                  if k not in ('id', 'checkpoint', 'executed', 'late_ticks', 'policy_log') and len(v)}
+                  if k not in ('id', 'checkpoint', 'executed', 'late_ticks', 'policy_log', 'jpeg') and len(v)}
+        if log.get('jpeg'):   # step t camera c = jpeg_data[jpeg_offsets[t, c, 0]:jpeg_offsets[t, c, 1]] (cv2.imdecode -> BGR)
+            sizes = np.array([[len(b) for b in step] for step in log['jpeg']], np.int64)
+            ends = np.cumsum(sizes).reshape(sizes.shape)
+            arrays['jpeg_offsets'] = np.stack([ends - sizes, ends], -1)
+            arrays['jpeg_data'] = np.concatenate([b for step in log['jpeg'] for b in step])
         if arrays:
             np.savez_compressed(folder / 'rollout.npz', **arrays)
         info = {'checkpoint': log['checkpoint'], 'policy': OPENVLA if log['checkpoint']['path'] == OPENVLA else 'baku',
                 'task_index': self.policy.task_index, 'task': self.policy.task_text,
                 'rate_hz': self.policy.rate_hz, 'steps': steps, 'late_ticks': log['late_ticks'], 'ended': reason,
-                'outcome': None, 'recorder_episode': self.record_episode,
+                'outcome': None,
                 'clip': {'position_m': self.args.max_position_m, 'rotation_rad': self.args.max_rotation_rad},
                 'robot_id': self.args.robot_id, 'camera_calibration_version': self.args.camera_calibration,
                 'demo_dataset': {'path': self.policy.info['dataset']['path'],
@@ -684,34 +645,8 @@ class Server:
                 'arrays': {k: list(np.shape(v)) for k, v in arrays.items()}}
         (folder / 'rollout.json').write_text(json.dumps(info, indent=1))
         return {'id': log['id'], 'folder': folder, 'info': info, 'log': log, 'steps': steps, 'reason': reason,
-                'outcome': None, 'record_episode': self.record_episode,
+                'outcome': None,
                 'task_index': self.policy.task_index}
-
-    def _collect_recording(self, run):
-        """Moves the run's recorder episode (cameras + robot bag) into <run>/recording once the recorder has
-        finished writing it, so each policy run is one folder and the demo episodes list stays clean."""
-        source = Path(self.args.recordings_dir).expanduser() / run['record_episode']
-        for _ in range(600):  # the recorder encodes the videos after stopping
-            try:
-                if json.loads((source / 'meta.json').read_text()).get('status') not in ('recording', 'processing'):
-                    break
-            except (OSError, ValueError):
-                pass
-            time.sleep(1.0)
-        else:
-            print('recording %s not finished after 10 min; left in %s' % (run['record_episode'], source), flush=True)
-            return
-        if not (run['folder'] / 'rollout.json').is_file():  # the run was deleted on the Rollouts tab meanwhile
-            print('run %s was deleted; its recording is left in %s' % (run['folder'].name, source), flush=True)
-            return
-        try:
-            shutil.move(str(source), str(run['folder'] / 'recording'))
-        except OSError as error:
-            print('could not move recording %s: %s' % (source, error), flush=True)
-            return
-        with self.lock:
-            run['info']['recording'] = 'recording'
-            update_info(run['folder'], recording='recording')
 
     def label(self, outcome):
         """Sets (or changes) the outcome of the last episode (in its rollout.json)."""
@@ -791,7 +726,7 @@ def make_http(server, port):
                 elif route == '/api/policy/preview':
                     server.preview(bool(body.get('on', True)))
                 elif route == '/api/policy/start':
-                    server.start(bool(body.get('home_first')), bool(body.get('record', True)))
+                    server.start(bool(body.get('home_first')))
                 elif route == '/api/policy/stop':
                     server.stop()
                 elif route == '/api/policy/label':
@@ -820,13 +755,8 @@ def main():
     parser.add_argument('--max-rotation-rad', type=float, default=0.3, help='clip of the rotation action')
     parser.add_argument('--camera-timeout-s', type=float, default=0.25)
     parser.add_argument('--out', default='data/rollouts', help='one folder per run (relative: to the repository)')
-    parser.add_argument('--record', default='http://localhost:8765', metavar='URL',
-                        help='recorder web UI used to record episodes ("" = none)')
     parser.add_argument('--robot-id', default='franka_fr3')
     parser.add_argument('--camera-calibration', default='unversioned')
-    parser.add_argument('--recordings-dir', default='data/teleop',
-                        help="the recorder's data_dir (config/recording.yaml): each run's recording is moved from "
-                             "there into <out>/<run>/recording")
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--oft', default='127.0.0.1:47950', metavar='HOST:PORT',
                         help='the OpenVLA-OFT server (vla/openvla/hpc.sh start: on the cluster, tunnelled here)')
@@ -836,7 +766,7 @@ def main():
                              'a query takes about 0.1 s)')
     parser.add_argument('--oft-token', default=str(HERE / 'runs' / 'live_token'), help='the shared secret')
     args = parser.parse_args()
-    for name in ('out', 'recordings_dir'):  # relative paths are relative to the repository
+    for name in ('out',):  # relative paths are relative to the repository
         value = Path(getattr(args, name)).expanduser()
         setattr(args, name, str(value if value.is_absolute() else ROOT / value))
 

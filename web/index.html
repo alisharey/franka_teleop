@@ -152,7 +152,6 @@
       <button class="btn" id="p-preview" title="Runs the policy on the live cameras and shows its actions. Nothing is sent to the robot.">Preview (no motion)</button>
       <button class="btn primary" id="p-start">Run episode</button>
       <label class="check"><input type="checkbox" id="p-homefirst" checked> home first</label>
-      <label class="check"><input type="checkbox" id="p-record" checked> record episode</label>
       <button class="btn stop" id="p-stop">Stop</button>
     </div>
     <div class="prow" id="p-steer" title="During an episode: hold a button and the arm moves that way (15 cm/s, robot base frame) instead of the policy's move; release to hand it back. Logged as a perturbation.">
@@ -535,13 +534,12 @@ function renderPolicy(p) {
   $('p-preview').disabled = !p.loaded || !(p.state === 'idle' || p.state === 'preview');
   $('p-preview').textContent = p.state === 'preview' ? 'Stop preview' : 'Preview (no motion)';
   $('p-start').disabled = !p.loaded || p.state !== 'idle' || p.no_motion;
-  $('p-record').disabled = !p.recorder;
   $('p-stop').disabled = !['running', 'homing', 'preview'].includes(p.state);
   const run = p.last_run;
   $('p-labelbar').hidden = !run || p.state === 'running';
   if (run) {
     $('p-lastrun').textContent = `${run.id} · ${run.steps} steps · ended: ${run.reason}` +
-      (run.record_episode ? ' · recorded' : '') + (run.outcome ? '' : ' · not labelled');
+      (run.outcome ? '' : ' · not labelled');
     for (const b of $('p-labels').children) b.classList.toggle('on', b.dataset.outcome === run.outcome);
   }
   const l = p.last || {}, a = l.action || [];
@@ -584,7 +582,7 @@ for (const b of document.querySelectorAll('#p-steer button')) {
 }
 window.addEventListener('blur', steerOff);
 $('p-preview').addEventListener('click', () => policyCmd('/api/policy/preview', { on: !(policy && policy.state === 'preview') }));
-$('p-start').addEventListener('click', () => policyCmd('/api/policy/start', { home_first: $('p-homefirst').checked, record: $('p-record').checked }));
+$('p-start').addEventListener('click', () => policyCmd('/api/policy/start', { home_first: $('p-homefirst').checked }));
 $('p-stop').addEventListener('click', () => policyCmd('/api/policy/stop'));
 pollPolicy();
 

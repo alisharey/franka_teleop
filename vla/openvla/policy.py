@@ -67,7 +67,8 @@ class OpenVLAOFTPolicy:
         self.columns = (np.full(7, np.nan), np.full(7, np.nan))
 
     def preprocess(self, frames):
-        return {key: images.apply(frames[key], self.spec, self.size).transpose(2, 0, 1) for key in self.pixel_keys}
+        """-> the step's JPEGs, exactly what the server gets (deploy.py logs these bytes, not pixels)"""
+        return {key: jpeg(images.apply(frames[key], self.spec, self.size).transpose(2, 0, 1)) for key in self.pixel_keys}
 
     def act(self, frames, preprocessed=False):
         if self.step_index >= self.max_steps:
@@ -75,8 +76,8 @@ class OpenVLAOFTPolicy:
         frames = frames if preprocessed else self.preprocess(frames)
         model_ms = None
         if self.out is None or self.row >= self.execute:   # a new chunk from this step's frames
-            reply, self.out = self.client.call('act', arrays={'image': jpeg(frames['pixels']),
-                                                              'wrist': jpeg(frames['pixels_egocentric'])},
+            reply, self.out = self.client.call('act', arrays={'image': frames['pixels'],
+                                                              'wrist': frames['pixels_egocentric']},
                                                task=self.task_text, step=self.step_index)
             self.row, self.query, model_ms = 0, self.query + 1, reply['ms']
         out, row = self.out, self.row

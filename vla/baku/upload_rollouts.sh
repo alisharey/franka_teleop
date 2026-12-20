@@ -18,7 +18,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 if [[ $POLICY == openvla_oft ]]; then
   # OpenVLA-OFT: the hidden states are on the cluster (the server's <run>/openvla_oft.npz): the labelled runs' folders go next
-  # to them (the full run, recording included) and the export runs there
+  # to them (the full run folder) and the export runs there
   RUNS=$CLUSTER_OPENVLA/deploy/rollouts
   python3 - "$ROOT/data/rollouts" > "$TMP/runs.txt" <<'PY'
 import json, sys
