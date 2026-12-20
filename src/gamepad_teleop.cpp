@@ -1395,9 +1395,16 @@ void run_gripper_worker(std::stop_token stop_token, const Config& config, Teleop
         std::cerr << "gripper state reading stopped: " << error.what() << '\n';
       }
     });
+    int last_done = 0;  // the last command carried out (1 open, 2 grasp); 0 after a failure
     while (!stop_token.stop_requested() && !stop_requested.load()) {
       if (input.take_gripper_action() != 0U) {
         const int action = input.gripper_action();
+        // Requests that flicker while a command runs (a policy's open/close/open/close) end up as one more
+        // request for the state already reached; a second grasp on a held object fails and the hand lets go.
+        if (action == last_done) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          continue;
+        }
         try {
           // Wide outer tolerance (Frankastein: 0.08 m) makes a grasp on any object
           // width up to fully open count as success instead of a failure.
@@ -1411,10 +1418,12 @@ void run_gripper_worker(std::stop_token stop_token, const Config& config, Teleop
             std::cerr << "gripper: " << (action == 1 ? "open" : "grasp")
                       << " did not reach its target (arm teleop continues)\n";
           }
+          last_done = action;
         } catch (const franka::CommandException& error) {
           // A rejected single command is reported, not treated as a fault, like
           // Frankastein's keyboard teleop. Connection loss still faults below.
           std::cerr << "gripper command rejected: " << error.what() << '\n';
+          last_done = 0;
         }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
