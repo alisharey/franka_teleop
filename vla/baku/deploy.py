@@ -606,18 +606,28 @@ class Server:
             self._set('idle', 'Preview stopped (%d steps, nothing sent).' % len(log['action']))
             return
         self.link.hold()
-        end_error = None
-        if remote:  # the server writes the episode's hidden states on the cluster (an error is shown; the run is saved)
-            try:
-                log['policy_log'] = policy.end(log['id'])
-            except Exception as error:
-                log['policy_log'] = None
-                end_error = 'OpenVLA-OFT server: the hidden states of %s were not written: %s' % (log['id'], error)
         run = self.save(log, reason)
         with self.lock:
             self.last_run = run
         self._set('idle', 'Episode ended (%s) after %d steps; saved %s. Label it below (needed for the failure-detection data).' % (
-            reason, run['steps'], run['id']), end_error)
+            reason, run['steps'], run['id']))
+        if remote:  # the server writes the episode's hidden states on the cluster: in the background, so Stop frees the page
+            threading.Thread(target=self._end_remote, args=(policy, run), daemon=True).start()
+
+    def _end_remote(self, policy, run):
+        """Ends the episode on the OpenVLA-OFT server and notes where its hidden states went in rollout.json (the next
+        episode's begin waits for this, the client sends one request at a time)."""
+        try:
+            result = policy.end(run['id'])
+        except Exception as error:
+            message = 'OpenVLA-OFT server: the hidden states of %s were not written: %s' % (run['id'], error)
+            print(message, flush=True)
+            with self.lock:
+                self.error = message
+            return
+        with self.lock:
+            run['info']['policy_log'] = result
+            update_info(run['folder'], policy_log=result)
 
     def save(self, log, reason):
         """Writes the rollout at once (unlabeled); label() adds or changes the outcome later."""

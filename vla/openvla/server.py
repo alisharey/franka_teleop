@@ -30,6 +30,7 @@ from oft_model import OFTPolicy  # noqa: I001  (first: it loads OFT's fork of tr
 import argparse
 import hmac
 import json
+import threading
 import os
 import socket
 import traceback
@@ -81,11 +82,14 @@ class Server:
         folder = Path(self.args.rollouts) / e['rollout']
         folder.mkdir(parents=True, exist_ok=True)
         queries = e['queries']
-        np.savez_compressed(folder / 'openvla_oft.npz', **{k: np.stack([q[k] for q in queries]) for k in queries[0]}
-                            if queries else {'step': np.zeros(0, int)})
-        (folder / 'openvla_oft.json').write_text(json.dumps(
-            {'model': self.args.ckpt, 'execute': e['execute'], 'queries': len(queries), 'chunk': CHUNK,
-             'decoding': 'parallel (one forward pass per chunk)', 'center_crop': True}, indent=1))
+        meta = {'model': self.args.ckpt, 'execute': e['execute'], 'queries': len(queries), 'chunk': CHUNK,
+                'decoding': 'parallel (one forward pass per chunk)', 'center_crop': True}
+
+        def write():   # in the background (uncompressed: float16 hidden states barely compress, zlib took ~0.05 s a query)
+            np.savez(folder / 'openvla_oft.npz', **{k: np.stack([q[k] for q in queries]) for k in queries[0]}
+                     if queries else {'step': np.zeros(0, int)})
+            (folder / 'openvla_oft.json').write_text(json.dumps(meta, indent=1))
+        threading.Thread(target=write).start()
         return {'path': str(folder / 'openvla_oft.npz'), 'queries': len(queries)}
 
     def serve(self):
