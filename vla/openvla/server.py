@@ -115,6 +115,9 @@ class Server:
                     wire.send(conn, *(reply if isinstance(reply, tuple) else (reply,)))
             except ConnectionError:
                 print('robot PC disconnected', flush=True)
+                if self.episode is not None:   # deploy ended mid-episode (Ctrl-C): keep what the episode got
+                    print('episode %s ended by the disconnect: %s' % (
+                        self.episode['rollout'], self.op_end({'rollout': self.episode['rollout']}, None)), flush=True)
             finally:
                 conn.close()
 
