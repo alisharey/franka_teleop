@@ -758,8 +758,9 @@ def main():
     parser.add_argument('--robot-id', default='franka_fr3')
     parser.add_argument('--camera-calibration', default='unversioned')
     parser.add_argument('--device', default='cuda')
-    parser.add_argument('--oft', default='127.0.0.1:47950', metavar='HOST:PORT',
-                        help='the OpenVLA-OFT server (vla/openvla/hpc.sh start: on the cluster, tunnelled here)')
+    parser.add_argument('--oft', default=os.environ.get('OFT_ADDR', '127.0.0.1:47950'), metavar='HOST:PORT',
+                        help='the OpenVLA-OFT server (vla/openvla/hpc.sh start: on the cluster, tunnelled here; '
+                             'env OFT_ADDR=<compute node>:47950 to reach a node directly, no tunnel)')
     parser.add_argument('--oft-rate-hz', type=float, default=10.0, help="OpenVLA-OFT's control rate (its data's, 10 Hz)")
     parser.add_argument('--oft-execute', type=int, default=int(os.environ.get('OFT_EXECUTE', 4)),
                         help='actions run from each 8-action chunk before the next query (env OFT_EXECUTE; '
