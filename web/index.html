@@ -255,6 +255,14 @@ function buildCams(cameras) {
   camsBuilt = true;
 }
 
+// The top timer: a recording's time, else a running policy episode's (steps / rate; renderPolicy sets policyRunS)
+let policyRunS = null, recordingS = null;
+function showTimer(recording) {
+  if (recording !== undefined) recordingS = recording;
+  const s = recordingS !== null ? recordingS : policyRunS;
+  $('timer').textContent = fmtTime(s !== null ? s : 0);
+  $('timer').classList.toggle('live', s !== null);
+}
 function renderStatus(s) {
   status = s;
   if (!camsBuilt) buildCams(s.cameras);
@@ -268,8 +276,7 @@ function renderStatus(s) {
   btn.classList.toggle('recording', s.recording);
   btn.disabled = s.busy;
   $('reclabel').textContent = s.busy ? 'Saving…' : (s.recording ? 'Stop' : 'Record');
-  $('timer').textContent = fmtTime(s.recording ? s.episode.elapsed_s : 0);
-  $('timer').classList.toggle('live', s.recording);
+  showTimer(s.recording ? s.episode.elapsed_s : null);
   const button = 'Y (gamepad) or A (Quest)';
   $('rechint').className = 'status' + (s.last_error ? ' warn' : '');
   $('rechint').textContent = s.last_error ? s.last_error :
@@ -497,6 +504,8 @@ async function policyCmd(path, body) { try { await papi(path, body || {}); } cat
 function policyLabel(outcome) { policyCmd('/api/policy/label', { outcome }); }
 function fmt(v, scale, digits) { return v === null || v === undefined ? '–' : (v * scale).toFixed(digits); }
 function renderPolicy(p) {
+  policyRunS = p.state === 'running' && p.rate_hz ? p.step / p.rate_hz : null;
+  showTimer();
   policy = p;
   $('policy').hidden = false;
   const busy = !['idle', 'preview'].includes(p.state);
@@ -525,7 +534,7 @@ function renderPolicy(p) {
   $('p-load').disabled = p.state !== 'idle';
   $('p-task').disabled = p.state !== 'idle';
   $('p-homebtn').disabled = p.state !== 'idle' || p.no_motion || !p.home_saved;
-  const gripperOpen = r.connected && r.gripper_width > 0.07;
+  const gripperOpen = r.connected && r.gripper_command !== 2;   // the teleop's target (1 open, 2 grasp), not the width: a request for the target it has is ignored
   $('p-gripper').textContent = !r.connected ? 'Gripper' : gripperOpen ? 'Close gripper' : 'Open gripper';
   $('p-gripper').dataset.open = gripperOpen ? '1' : '';
   $('p-gripper').disabled = !['idle', 'running'].includes(p.state) || p.no_motion || !r.connected;

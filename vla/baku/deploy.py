@@ -143,7 +143,7 @@ class RosIO:
         state = self._deserialize(data, self._state_type)
         sample = {'q': np.array(state.q), 'ee_xyz': [float(v) for v in state.o_t_ee[12:15]],
                   'motion_enabled': bool(state.motion_enabled), 'deadman': bool(state.deadman),
-                  'gripper_width': float(state.gripper_width), 'robot_mode': int(state.robot_mode),
+                  'gripper_width': float(state.gripper_width), 'gripper_command': int(state.gripper_command), 'robot_mode': int(state.robot_mode),
                   'dq_max': float(np.max(np.abs(state.dq)))}
         with self.lock:
             self.state, self.state_time = sample, now
@@ -240,6 +240,7 @@ class Server:
             return {'connected': False}
         out = {'connected': True, 'ee_xyz': [round(v, 4) for v in robot['ee_xyz']],
                'motion_enabled': robot['motion_enabled'], 'gripper_width': round(robot['gripper_width'], 4),
+               'gripper_command': robot['gripper_command'],   # the teleop's target: 0 none yet, 1 open, 2 grasp
                'moving': robot['dq_max'] > 0.01}
         if self.home_joints is not None:
             error = float(np.max(np.abs(robot['q'] - self.home_joints)))
