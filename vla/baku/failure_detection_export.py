@@ -35,6 +35,16 @@ ACTION_NAMES = ['dx', 'dy', 'dz', 'droll', 'dpitch', 'dyaw', 'dgripper']
 OUTCOMES = ('success', 'failure', 'intervention')
 
 
+def chunk_mode(checkpoint):
+    """OpenVLA-OFT's chunk mode (vla/openvla/policy.py); runs from before --oft-mode: 'average' / no key -> execute.
+    None for BAKU (no 'execute')."""
+    if 'mode' in checkpoint:
+        return checkpoint['mode']
+    if 'execute' not in checkpoint:
+        return None
+    return 'average' if checkpoint.get('average') else 'execute'
+
+
 def demo_dataset(info):
     """Training-data provenance: recorded at save time; for older runs, from the checkpoint's run config."""
     if info.get('demo_dataset'):
@@ -71,11 +81,14 @@ def export_run(folder, out, tasks, suite, defaults, policy='baku'):
     with open(str(stem) + '.pkl', 'wb') as f:
         if policy == 'openvla_oft':   # the step's chunk row: (T, 7, 4096), kept by the server on the cluster
             server = np.load(folder / 'openvla_oft.npz')
-            query, row = log['chunk_query'], log['chunk_row']
-            first = np.flatnonzero(np.r_[True, np.diff(query) != 0])     # the step each query was made at
-            if len(server['step']) != query[-1] + 1 or not np.array_equal(server['step'], first):
+            query, row = np.asarray(log['chunk_query']), np.asarray(log['chunk_row'])
+            made = np.arange(len(query)) - row         # the step each step's query was made at
+            # every query used, in order (realtime: the last one may have gone out unused), each at the step it was made
+            if (not np.array_equal(np.unique(query), np.arange(query[-1] + 1))
+                    or len(server['step']) - (query[-1] + 1) not in (0, 1)
+                    or not np.array_equal(server['step'][query], made)):
                 raise ValueError('%s: openvla_oft.npz has queries at steps %s, the run at %s' % (
-                    folder.name, server['step'][:5], first[:5]))
+                    folder.name, server['step'][:5], np.unique(made)[:5]))
             hidden = torch.tensor(server['hidden'][query, row], dtype=torch.float32)
         else:                     # BAKU (T, 256) -> (T, 1, 256)
             hidden = torch.tensor(log['feature'], dtype=torch.float32).unsqueeze(1)
@@ -105,7 +118,8 @@ def export_run(folder, out, tasks, suite, defaults, policy='baku'):
             'executed_action': 'the CSV holds the policy actions; the .npz sent_action holds what was sent after '
                                'the clip (clipped_steps counts the steps it changed)',
             'chunk_execute': info['checkpoint'].get('execute'),   # OpenVLA-OFT: actions run per 8-action chunk
-            'chunk_average': info['checkpoint'].get('average'),   # OpenVLA-OFT: BAKU-style mean over overlapping chunks (the CSV action); entropies/hidden = the newest chunk's row
+            'chunk_mode': chunk_mode(info['checkpoint']),         # OpenVLA-OFT: execute / average / realtime (vla/openvla/policy.py)
+            'chunk_average': None if chunk_mode(info['checkpoint']) is None else chunk_mode(info['checkpoint']) != 'execute',   # the CSV action is the BAKU-style mean over overlapping chunks; entropies/hidden = the step's chunk row
             'steps': int(info['steps']), 'duration_s': float(log['t'][-1]), 'ended': info.get('ended'),
             'late_ticks': info.get('late_ticks'), 'clipped_steps': clipped,
             'rollout_id': folder.name,
