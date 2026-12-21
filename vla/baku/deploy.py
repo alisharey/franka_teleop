@@ -337,15 +337,16 @@ class Server:
         self.loaded = None
         host, port = self.args.oft.rsplit(':', 1)
         policy = OpenVLAOFTPolicy(host, int(port), Path(self.args.oft_token).read_text().strip(),
-                                  self.args.oft_rate_hz, self.args.max_steps, self.args.oft_execute)
+                                  self.args.oft_rate_hz, self.args.max_steps, self.args.oft_execute, self.args.oft_average)
         policy.act(policy.preprocess({k: np.zeros((480, 640, 3), np.uint8) for k in policy.pixel_keys}),
                    preprocessed=True)  # warm-up
         policy.reset()
         self.policy = policy
         step = Path(policy.model).name                       # step_030000
         short = 'oft_%dk' % (int(step.split('_')[-1]) // 1000) if step.split('_')[-1].isdigit() else 'oft'
-        self.loaded = {'path': OPENVLA, 'label': 'OpenVLA-OFT %s, %d of 8 per query' % (step, policy.execute),
-                       'short': short, 'task': policy.task_text, 'execute': policy.execute,
+        self.loaded = {'path': OPENVLA, 'label': 'OpenVLA-OFT %s, %d of 8 per query%s' % (
+                           step, policy.execute, ', averaged' if policy.average else ''),
+                       'short': short, 'task': policy.task_text, 'execute': policy.execute, 'average': policy.average,
                        'model': policy.model}
         self._set('idle', 'Loaded OpenVLA-OFT %s (cluster, %s): %d of each 8-action chunk run before the next query.' % (
             step, self.args.oft, policy.execute))
@@ -796,6 +797,8 @@ def main():
     parser.add_argument('--oft-execute', type=int, default=int(os.environ.get('OFT_EXECUTE', 4)),
                         help='actions run from each 8-action chunk before the next query (env OFT_EXECUTE; '
                              'a query takes about 0.1 s)')
+    parser.add_argument('--oft-average', action='store_true', default=os.environ.get('OFT_AVERAGE', '0') == '1',
+                        help="BAKU's temporal aggregation over the overlapping chunks (env OFT_AVERAGE=1; vla/openvla/policy.py)")
     parser.add_argument('--oft-token', default=str(HERE / 'runs' / 'live_token'), help='the shared secret')
     args = parser.parse_args()
     for name in ('out',):  # relative paths are relative to the repository

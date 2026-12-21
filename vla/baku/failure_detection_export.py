@@ -105,6 +105,7 @@ def export_run(folder, out, tasks, suite, defaults, policy='baku'):
             'executed_action': 'the CSV holds the policy actions; the .npz sent_action holds what was sent after '
                                'the clip (clipped_steps counts the steps it changed)',
             'chunk_execute': info['checkpoint'].get('execute'),   # OpenVLA-OFT: actions run per 8-action chunk
+            'chunk_average': info['checkpoint'].get('average'),   # OpenVLA-OFT: BAKU-style mean over overlapping chunks (the CSV action); entropies/hidden = the newest chunk's row
             'steps': int(info['steps']), 'duration_s': float(log['t'][-1]), 'ended': info.get('ended'),
             'late_ticks': info.get('late_ticks'), 'clipped_steps': clipped,
             'rollout_id': folder.name,

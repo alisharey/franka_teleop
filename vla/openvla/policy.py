@@ -8,7 +8,13 @@ the frames of that step. Per step: the chunk row's bin entropies / largest bin p
 OpenVLA CSV fields), and policy.last['extra'] = which query and which row of it (deploy.py logs them per step: the
 failure-detection export takes the step's hidden states from that row). The hidden states stay on the cluster: begin() /
 end() around a robot episode make the server write them there (<rollouts>/<run id>/openvla_oft.npz).
+
+average=True: BAKU's temporal aggregation (baku/agent/baku.py): a step's action is the weighted mean of every kept chunk's
+row for that step (all 7 values, the gripper too: the teleop's 0.65/0.35 hysteresis turns it into one switch), weights
+exp(-0.01 i), i = 0 the oldest chunk. With execute 2 that is up to 4 chunks (BAKU queries every step: up to 10). The
+entropy columns and extra stay the newest chunk's row (the hidden states the export takes).
 """
+import collections
 import sys
 from pathlib import Path
 
@@ -33,13 +39,13 @@ def jpeg(chw):
 class OpenVLAOFTPolicy:
     remote = True   # deploy.py: no per-step features here (the server keeps them)
 
-    def __init__(self, host, port, token, rate_hz, max_steps, execute):
+    def __init__(self, host, port, token, rate_hz, max_steps, execute, average=False):
         self.client = wire.Client(host, port, token)
         info = self.client.call('info')[0]
         self.model, self.size, self.chunk = info['model'], int(info['image_size']), int(info['chunk'])
         if not 1 <= execute <= self.chunk:
             raise ValueError('execute must be 1..%d (the chunk), got %d' % (self.chunk, execute))
-        self.execute = int(execute)
+        self.execute, self.average = int(execute), bool(average)
         self.info = {'task_names': list(info['tasks']), 'task_texts': list(info['tasks']), 'num_queries': self.chunk,
                      'dataset': {'path': '/l/users/ali.abouzeid/openvla-franka/data/franka_6task_newmw_2cam_224',
                                  'episode_ids': []}}
@@ -65,6 +71,7 @@ class OpenVLAOFTPolicy:
     def reset(self):
         self.step_index, self.last, self.out, self.row, self.query = 0, {}, None, 0, -1
         self.columns = (np.full(7, np.nan), np.full(7, np.nan))
+        self.chunks = collections.deque()   # (query step, (8, 7) actions), oldest first: for average
 
     def preprocess(self, frames):
         """-> the step's JPEGs, exactly what the server gets (deploy.py logs these bytes, not pixels)"""
@@ -80,8 +87,15 @@ class OpenVLAOFTPolicy:
                                                               'wrist': frames['pixels_egocentric']},
                                                task=self.task_text, step=self.step_index)
             self.row, self.query, model_ms = 0, self.query + 1, reply['ms']
+            self.chunks.append((self.step_index, np.array(self.out['actions'], np.float64)))
+            while self.step_index - self.chunks[0][0] >= self.chunk:   # no longer covers this step
+                self.chunks.popleft()
         out, row = self.out, self.row
         action = np.array(out['actions'][row], np.float64)
+        if self.average:
+            rows = np.array([actions[self.step_index - step] for step, actions in self.chunks])
+            weights = np.exp(-0.01 * np.arange(len(rows)))
+            action = weights @ rows / weights.sum()
         self.columns = (np.array(out['token_entropy'][row]), np.array(out['token_prob'][row]))
         self.last = {'entropy_avg': float(np.mean(out['token_entropy'][row])), 'action_chunk': np.array(out['actions']),
                      'model_ms': model_ms, 'extra': {'chunk_query': self.query, 'chunk_row': row}}
